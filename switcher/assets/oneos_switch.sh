@@ -6625,6 +6625,8 @@ L=$STAGE/uxboost.log
 SEEN=' '
 n=0
 mark() { echo "$1 1" > $W/sched_low_latency 2>/dev/null; echo "$1 1" > $W/sched_per_task_boost 2>/dev/null; }
+# mksh leaks positional args on top-level `set --` inside a loop; function scope frees them on return.
+proc_key() { _p=$1; set -- ${2##*) }; k="$_p:${20}"; }
 echo "$(date +%T) start" > $L
 last=''
 while [ -s $STAGE/guest_mntns ] && [ ! -f $STAGE/data/oneos_rec_stop ]; do
@@ -6634,8 +6636,7 @@ while [ -s $STAGE/guest_mntns ] && [ ! -f $STAGE/data/oneos_rec_stop ]; do
         NEW=' '
         for p in $cur; do
             read -r st < /proc/$p/stat 2>/dev/null || continue
-            set -- ${st##*) }
-            k="$p:${20}"
+            proc_key "$p" "$st"
             NEW="$NEW$k "
             case "$SEEN" in *" $k "*) continue ;; esac
             # 0.5.69: the guest's own processes only. top-app also holds One UI's side, OneOS's helpers
@@ -6666,7 +6667,7 @@ done
 echo "$(date +%T) stop" >> $L
 UXBOOSTEOF
     chmod 700 "$STAGE/oneos_uxboost.sh"
-    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; exec /system/bin/sh $STAGE/oneos_uxboost.sh $STAGE" </dev/null >/dev/null 2>&1 &
+    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; echo 0 > /proc/\$\$/oom_score_adj 2>/dev/null; exec /system/bin/sh $STAGE/oneos_uxboost.sh $STAGE" </dev/null >/dev/null 2>&1 &
     echo "UX boost: the drawing threads of the app in use, SystemUI and window animations low-latency in WALT ($STAGE/uxboost.log)"
 fi
 
