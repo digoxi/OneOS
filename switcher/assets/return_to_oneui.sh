@@ -137,7 +137,7 @@ fi
 if [ -f "$S/boot_status.sh" ]; then
     . "$S/boot_status.sh"
     oneos_boot_begin return
-    oneos_boot_wait_ready 5 || echo "Return splash: live renderer not ready after 5 s"
+    oneos_boot_wait_ready 1 || echo "Return splash: live renderer not ready after 1 s"
     # system_server / zygote teardown can blank the outgoing display. Retain
     # the posted return frame while ColorOS still owns a working display.
     oneos_boot_hold_display

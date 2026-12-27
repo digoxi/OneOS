@@ -1015,15 +1015,18 @@ fi
 # What a return without a reboot compares against (return_to_oneui.sh): One
 # UI's APEX devices, props, SELinux mode and the servicemanager names it keeps,
 # recorded while One UI is still whole. Read only; without it the return reboots.
-echo "preflight: return baseline start $(date +%T)"
-/system/bin/sh "$STAGE/return_to_oneui.sh" baseline
-echo "preflight: return baseline done $(date +%T)"
-echo "preflight: guest baseline start $(date +%T)"
-STAGE="$STAGE" /system/bin/sh "$STAGE/guest_runtime.sh" baseline || {
+echo "preflight: baselines start (parallel) $(date +%T)"
+/system/bin/sh "$STAGE/return_to_oneui.sh" baseline &
+_ret_base_pid=$!
+STAGE="$STAGE" /system/bin/sh "$STAGE/guest_runtime.sh" baseline &
+_guest_base_pid=$!
+wait "$_guest_base_pid" || {
+    wait "$_ret_base_pid" 2>/dev/null || true
     echo 'Guest root baseline failed before stopping One UI; switch cancelled'
     exit 3
 }
-echo "preflight: guest baseline done $(date +%T)"
+wait "$_ret_base_pid"
+echo "preflight: baselines done $(date +%T)"
 
 # Full logcat of the session (host and guest share logd) for pull-run-logs.sh.
 # Started here so no session runs without it: run 31 was launched without the

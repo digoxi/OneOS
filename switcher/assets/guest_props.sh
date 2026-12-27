@@ -2942,9 +2942,13 @@ remove)
     # The guest's FRP node (add): its loop is detached with the stage's others by return_to_oneui.sh.
     rm -f /dev/block/oneos_frp 2>/dev/null
     if [ -f "$OVR" ]; then
-        while IFS= read -r line; do
-            "$RP" -n "${line%%=*}" "${line#*=}" 2>/dev/null && echo "guest_props: restored host ${line%%=*}=${line#*=}"
-        done < "$OVR"
+        if [ -s "$OVR" ] && "$RP" -n -f "$OVR" 2>/dev/null; then
+            echo "guest_props: restored $(wc -l < "$OVR") host overridden props (batched)"
+        else
+            while IFS= read -r line; do
+                "$RP" -n "${line%%=*}" "${line#*=}" 2>/dev/null && echo "guest_props: restored host ${line%%=*}=${line#*=}"
+            done < "$OVR"
+        fi
         rm -f "$OVR"
     fi
     rm -f "$STAGE/guest_props.boot"
@@ -3184,11 +3188,20 @@ restore-persist)
                 print "R " l
             }
         }' > "$plan"
+    # Batch all memory-only blanks (B) in one resetprop -n -f call; fall back per-line if needed.
+    sed -n 's/^B \(.*\)$/\1=/p' "$plan" > "$STAGE/persist_props.blank"
+    batch_b_ok=0
+    if [ -s "$STAGE/persist_props.blank" ] && "$RP" -n -f "$STAGE/persist_props.blank" 2>/dev/null; then
+        sed -n 's/^B \(.*\)$/\1/p' "$plan" >> "$BLANKED.persist"
+        blanked_p=$(wc -l < "$STAGE/persist_props.blank")
+        batch_b_ok=1
+    fi
+    rm -f "$STAGE/persist_props.blank"
     # The whole line as it is: a restored value keeps its own leading and trailing spaces.
     while IFS= read -r line; do
         op=${line%% *}; val=${line#* }
         case "$op" in
-            B) if "$RP" -n "$val" "" 2>/dev/null; then echo "$val" >> "$BLANKED.persist"; blanked_p=$((blanked_p + 1)); else failed=$((failed + 1)); fi ;;
+            B) [ "$batch_b_ok" = 1 ] || { if "$RP" -n "$val" "" 2>/dev/null; then echo "$val" >> "$BLANKED.persist"; blanked_p=$((blanked_p + 1)); else failed=$((failed + 1)); fi; } ;;
             D) if "$RP" -p --delete "$val" 2>/dev/null; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi ;;
             R) if "$RP" -p "${val%%=*}" "${val#*=}" 2>/dev/null; then restored=$((restored + 1)); else failed=$((failed + 1)); fi ;;
         esac

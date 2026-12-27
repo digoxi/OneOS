@@ -154,11 +154,11 @@ baseline)
         : > "$B/allowlist.protected"
     fi
     : > "$B/host-frameworks"
-    for proc in /proc/[0-9]*; do
-        name=$({ tr '\000' ' ' < "$proc/cmdline"; } 2>/dev/null || true)
+    for pid in $(pidof vectord lspd org.lsposed.lspd org.matrix.vector.daemon 2>/dev/null); do
+        [ -r "/proc/$pid/cmdline" ] || continue
+        name=$({ tr '\000' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null || true)
         case "$name" in vectord|vectord' '*|lspd|lspd' '*|org.lsposed.lspd|org.lsposed.lspd' '*|org.matrix.vector.daemon|org.matrix.vector.daemon' '*)
-            pid=${proc##*/}
-            start=$(awk '{print $22}' "$proc/stat")
+            start=$(awk '{print $22}' "/proc/$pid/stat")
             kill -STOP "$pid" || exit 1
             echo "$pid $start" >> "$B/host-frameworks"
             ;;

@@ -1608,23 +1608,14 @@ if [ -f /data/guest_audio.flag ]; then
     # lives in the guest's /data like the other keeper logs; the pid file also
     # guards against pid reuse restarting a fresh HAL, which would only cost
     # another HAL restart, never a broken one.
-    hpid=$(dumpsys --pid android.hardware.audio.core.IModule/default 2>/dev/null | head -n 1 | tr -dc 0-9)
-    hprev=$(cat /data/oneos_audio_hal.pid 2>/dev/null)
-    if [ -n "$hpid" ] && [ "$hpid" = "$hprev" ]; then
-        echo "[Pivoted Root] audio HAL survived the guest restart as pid $hpid; restarting it for a fresh primary output"
-        for hsv in $(getprop | sed -n 's/^\[init\.svc\.\(vendor\.audio-hal[^]]*\)\]: \[running\]$/\1/p' | tr '\n' ' '); do
-            setprop ctl.restart "$hsv"
-        done
-        n=0
-        while [ $n -lt 100 ]; do
-            sleep 0.2
-            hpid=$(dumpsys --pid android.hardware.audio.core.IModule/default 2>/dev/null | head -n 1 | tr -dc 0-9)
-            if [ -n "$hpid" ] && [ "$hpid" != "$hprev" ]; then break; fi
-            n=$((n + 1))
-        done
+    if grep -rq "android.hardware.audio.core" /vendor/etc/vintf/ 2>/dev/null; then
+        hpid=$(dumpsys --pid android.hardware.audio.core.IModule/default 2>/dev/null | head -n 1 | tr -dc 0-9)
+        hprev=$(cat /data/oneos_audio_hal.pid 2>/dev/null)
         if [ -n "$hpid" ] && [ "$hpid" = "$hprev" ]; then
-            echo "[Pivoted Root] audio HAL still pid $hpid after the ctl.restart; killing it"
-            kill -9 "$hpid" 2>/dev/null || true
+            echo "[Pivoted Root] audio HAL survived the guest restart as pid $hpid; restarting it for a fresh primary output"
+            for hsv in $(getprop | sed -n 's/^\[init\.svc\.\(vendor\.audio-hal[^]]*\)\]: \[running\]$/\1/p' | tr '\n' ' '); do
+                setprop ctl.restart "$hsv"
+            done
             n=0
             while [ $n -lt 100 ]; do
                 sleep 0.2
@@ -1632,13 +1623,26 @@ if [ -f /data/guest_audio.flag ]; then
                 if [ -n "$hpid" ] && [ "$hpid" != "$hprev" ]; then break; fi
                 n=$((n + 1))
             done
+            if [ -n "$hpid" ] && [ "$hpid" = "$hprev" ]; then
+                echo "[Pivoted Root] audio HAL still pid $hpid after the ctl.restart; killing it"
+                kill -9 "$hpid" 2>/dev/null || true
+                n=0
+                while [ $n -lt 100 ]; do
+                    sleep 0.2
+                    hpid=$(dumpsys --pid android.hardware.audio.core.IModule/default 2>/dev/null | head -n 1 | tr -dc 0-9)
+                    if [ -n "$hpid" ] && [ "$hpid" != "$hprev" ]; then break; fi
+                    n=$((n + 1))
+                done
+            fi
+            echo "[Pivoted Root] audio HAL pid after the restart: ${hpid:-none} (waited $((n / 5))s)"
         fi
-        echo "[Pivoted Root] audio HAL pid after the restart: ${hpid:-none} (waited $((n / 5))s)"
+        if [ -n "$hpid" ]; then echo "$hpid" > /data/oneos_audio_hal.pid; fi
+        n=0
+        while [ $n -lt 50 ] && ! service check android.hardware.audio.core.IModule/default 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
+        echo "[Pivoted Root] audio HAL IModule/default:$(service check android.hardware.audio.core.IModule/default 2>/dev/null | cut -d: -f2) after $((n / 5))s"
+    else
+        echo "[Pivoted Root] audio HAL: HIDL (skipped AIDL IModule/default wait)"
     fi
-    if [ -n "$hpid" ]; then echo "$hpid" > /data/oneos_audio_hal.pid; fi
-    n=0
-    while [ $n -lt 50 ] && ! service check android.hardware.audio.core.IModule/default 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
-    echo "[Pivoted Root] audio HAL IModule/default:$(service check android.hardware.audio.core.IModule/default 2>/dev/null | cut -d: -f2) after $((n / 5))s"
     # The record above ran while the full launch's own HAL restart (oneos_switch.sh)
     # may not have registered the module yet; record the pid now that it is up, so
     # the next guest restart can tell a surviving HAL from a fresh one.
