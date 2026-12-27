@@ -343,7 +343,7 @@ add)
         # On adaptive panels a timer under 600 ms becomes 600 ms for the session; the A36 (600) and phones
         # without a timer (0 or unset) are unchanged. ONEOS_GUEST_IDLE_TIMER_MIN=0 leaves it, another number is
         # the floor in ms.
-        IT=ro.surface_flinger.set_idle_timer_ms; ITM=${ONEOS_GUEST_IDLE_TIMER_MIN:-600}
+        IT=ro.surface_flinger.set_idle_timer_ms; ITM=${ONEOS_GUEST_IDLE_TIMER_MIN:-1200}
         hv=$(getprop "$IT")
         case "$hv$ITM" in *[!0-9]*) hv="" ;; esac
         if [ -f "$STAGE/data/oneos_adaptive" ] && [ -n "$hv" ] && [ "$ITM" -gt 0 ] && [ "$hv" -gt 0 ] && [ "$hv" -lt "$ITM" ]; then
@@ -366,6 +366,52 @@ add)
            ! grep -qxF ro.surface_flinger.uclamp.min "$HOST" && ! grep -q '^ro\.surface_flinger\.uclamp\.min=' "$NEW"; then
             echo "ro.surface_flinger.uclamp.min=$UCL" >> "$NEW"
             echo "guest_props: ro.surface_flinger.uclamp.min=$UCL for the session (SurfaceFlinger's main thread while the panel is on)"
+        fi
+        # Keep 120 Hz alive long enough after finger lift so flings/animations do
+        # not drop immediately to a background 30 Hz video/PiP rate (e.g. Samsung's
+        # 300 ms touchTimer dropping mid-fling during YouTube PiP).
+        TT=ro.surface_flinger.set_touch_timer_ms; TTM=${ONEOS_GUEST_TOUCH_TIMER_MIN:-2500}
+        hv=$(getprop "$TT")
+        case "$hv$TTM" in *[!0-9]*) hv="" ;; esac
+        if [ -f "$STAGE/data/oneos_adaptive" ] && [ -n "$hv" ] && [ "$TTM" -gt 0 ] && [ "$hv" -gt 0 ] && [ "$hv" -lt "$TTM" ]; then
+            if "$RP" -n "$TT" "$TTM" 2>/dev/null; then
+                echo "$TT=$hv" >> "$OVR"
+                echo "guest_props: $TT=$TTM for the session (was '$hv': kept touch refresh boost across flings)"
+            else
+                echo "guest_props: $TT could not be set"
+            fi
+        fi
+        # Re-enable SF client composition cache (Samsung vendor sets =1), disable
+        # Samsung's GL backpressure (which skips every other 120Hz frame whenever
+        # PiP forces CLIENT/GPU composition), and clear Samsung's cramped 100 us
+        # legacy SF phase offsets when the guest's product build.prop wants dynamic WorkDuration.
+        if [ "${ONEOS_GUEST_SF_CACHE:-1}" = 1 ] && grep -qxF "debug.sf.disable_client_composition_cache" "$HOST"; then
+            hv=$(getprop debug.sf.disable_client_composition_cache)
+            if [ "$hv" = 1 ] && "$RP" -n debug.sf.disable_client_composition_cache 0 2>/dev/null; then
+                echo "debug.sf.disable_client_composition_cache=$hv" >> "$OVR"
+                echo "guest_props: debug.sf.disable_client_composition_cache=0 for the session (was '$hv')"
+            fi
+        fi
+        if [ "${ONEOS_GUEST_SF_GL_BACKPRESSURE:-0}" = 0 ] && grep -qxF "debug.sf.enable_gl_backpressure" "$HOST"; then
+            hv=$(getprop debug.sf.enable_gl_backpressure)
+            if [ "$hv" = 1 ] && "$RP" -n debug.sf.enable_gl_backpressure 0 2>/dev/null; then
+                echo "debug.sf.enable_gl_backpressure=$hv" >> "$OVR"
+                echo "guest_props: debug.sf.enable_gl_backpressure=0 for the session (was '$hv')"
+            fi
+        fi
+        if [ "${ONEOS_GUEST_SF_DYNAMIC_PHASE:-1}" = 1 ] &&
+           grep -q '^debug\.sf\.early_phase_offset_ns=$' "$ROOTFS/product/etc/build.prop" "$ROOTFS/system/product/etc/build.prop" 2>/dev/null; then
+            for pk in debug.sf.early_phase_offset_ns debug.sf.early_app_phase_offset_ns \
+                      debug.sf.early_gl_phase_offset_ns debug.sf.early_gl_app_phase_offset_ns \
+                      debug.sf.high_fps_early_phase_offset_ns debug.sf.high_fps_early_gl_phase_offset_ns \
+                      debug.sf.high_fps_late_app_phase_offset_ns debug.sf.high_fps_late_sf_phase_offset_ns; do
+                grep -qxF "$pk" "$HOST" || continue
+                hv=$(getprop "$pk")
+                if [ -n "$hv" ] && "$RP" -n "$pk" "" 2>/dev/null; then
+                    echo "$pk=$hv" >> "$OVR"
+                    echo "guest_props: $pk='' for the session (was '$hv')"
+                fi
+            done
         fi
     fi
     # ColorOS's animation level. OPPO's launcher turns its material blur on

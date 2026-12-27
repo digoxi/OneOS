@@ -267,6 +267,10 @@ echo "=== [1/4] $(date +%T) Terminating Container Supervision & Zygote ==="
 # guest (a 30 KB unplayable file) and its retry logged 'Failed to get display
 # id' once SurfaceFlinger was gone.
 touch /data/local/tmp/oneos/data/oneos_rec_stop 2>/dev/null
+_wg=$(cat "$S/data/oneos_wacom_guard.pid" 2>/dev/null) || true
+[ -n "$_wg" ] && grep -q wacom_sleep_guard "/proc/$_wg/cmdline" 2>/dev/null && { kill -STOP "$_wg" 2>/dev/null; pkill -P "$_wg" 2>/dev/null; kill -9 "$_wg" 2>/dev/null; } || true
+rm -f "$S/data/oneos_wacom_guard.pid" 2>/dev/null || true
+[ -w /sys/class/sec/sec_epen/epen_disable_mode ] && echo 0 > /sys/class/sec/sec_epen/epen_disable_mode 2>/dev/null || true
 # Restore only limits still owned by this session before One UI resumes.
 STAGE="$S" BB="$BB" /system/bin/sh "$S/fold8_coloros.sh" performance-restore || echo "Performance limits: restore failed; see performance_handover.log"
 # The return-keys readers (oneos_switch.sh) live in the host namespace.
@@ -383,6 +387,8 @@ if [ -f $S/charge_bridge.active ]; then
     rm -f $S/charge_bridge.active
     echo "Charging bridge: restored battery lcd=1 siop_level=100"
 fi
+# gaming_thermal_v2
+[ -x "$S/oneos_thermal_tune.sh" ] && /system/bin/sh "$S/oneos_thermal_tune.sh" restore "$S"
 if [ -f $S/exynos_perf.before ]; then
     if [ -n "$(cat $S/exynos_perf.boot 2>/dev/null)" ] &&
         [ "$(cat $S/exynos_perf.boot 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]; then
@@ -1512,6 +1518,8 @@ fi
 for name in vold SurfaceFlinger media.audio_policy media.audio_flinger installd; do
     wait_found "$name" 5 || failsafe "$name is not registered"
 done
+_h_lmkd=$(getprop init.svc_debug_pid.lmkd 2>/dev/null)
+[ -n "$_h_lmkd" ] && kill -CONT "$_h_lmkd" 2>/dev/null || true
 for svc in vold keystore2 servicemanager hwservicemanager logd lmkd installd; do
     [ "$(base_prop init.svc.$svc)" = running ] || continue
     [ "$(getprop init.svc.$svc)" = running ] || failsafe "$svc is $(getprop init.svc.$svc), was running"

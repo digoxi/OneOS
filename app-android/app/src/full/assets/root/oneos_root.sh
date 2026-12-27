@@ -144,7 +144,7 @@ IMAGE_SDK=37
 # refuses the pair as before. Why the pair is tried at all: the One UI 9.5 set reads the phone's installd codes at
 # runtime by name and signature (RUNTIME_CODES), and IGateKeeperService codes 1-6 are the same in AOSP Android 16
 # and One UI 9.5; its camera codes are One UI 9.0's, so guest_prepare.sh keeps the camera off there.
-ONEOS_A17_ON_A16=0
+ONEOS_A17_ON_A16=1
 # 0.5.57 testing APK only (owner 12-03: "post a test apk with EvoX in testing topic"): with -Poneos.aospOnA16=true the
 # Gradle build's copy says 1 here too, and a17_on_a16_set routes Evolution X on the S22s held on One UI 8 to its One UI 8
 # set (evox-a16), as Profiles.withAospOnA16 offers it. 0 in every other build: that pair is refused as before.
