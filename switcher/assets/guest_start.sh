@@ -1382,6 +1382,22 @@ if [ -n "$SHARE_HELD" ]; then
             echo "$(date +%T) media rescan asked" || echo "$(date +%T) media rescan refused; the gallery lists them at its next scan"
     ) </dev/null >> /data/oneos_share.log 2>&1 &
 fi
+# Ensure /storage/emulated and /storage/self/primary are visible in the guest
+# root mount namespace (used by OneOS Guest Root `su` and guest `adbd`) once
+# vold mounts FUSE at /mnt/user/0/emulated. Without this, root apps like
+# Obtainium and KingInstaller get ENOENT on /storage/emulated/0/... paths.
+(
+    UE=/mnt/user/0/emulated
+    n=0
+    until awk -v m="$UE" '$5 == m {f = 1} END {exit !f}' /proc/self/mountinfo && [ -d "$UE/0/Android" ]; do
+        n=$((n + 1)); [ $n -ge 300 ] && exit 0
+        sleep 1
+    done
+    mkdir -p /storage/emulated /storage/self 2>/dev/null
+    awk '$5 == "/storage/emulated" {f = 1} END {exit !f}' /proc/self/mountinfo || \
+        $BB mount --rbind "$UE" /storage/emulated 2>/dev/null || true
+    ln -sfn /storage/emulated/0 /storage/self/primary 2>/dev/null || true
+) </dev/null >/dev/null 2>&1 &
 n=0
 while [ $n -lt 50 ]; do
     [ "$(svc_pid $VOLD_NAME)" = "$VOLD_PID" ] && break
@@ -1699,7 +1715,8 @@ if [ -f /data/guest_audio.flag ]; then
     echo "[Pivoted Root] guest audioserver PID: $AS_PID (registers once the guest framework is up)"
     echo "=== $(date '+%F %T') session: guest audioserver $AS_PID" >> /data/audio_keeper.log
     $BB sh -c 'as=$1
-        owner() { dumpsys --pid media.audio_policy 2>/dev/null | tr -dc 0-9; }
+        owner() { timeout -k 2 5 dumpsys --pid media.audio_policy 2>/dev/null | tr -dc 0-9; }
+        flinger_ok() { timeout -k 2 5 service check media.audio_flinger 2>/dev/null | grep -q ": found"; }
         handover() {
             kill -9 $as 2>/dev/null; rm -f /data/guest_audio.flag
             setprop ctl.start audioserver
@@ -1802,21 +1819,17 @@ if [ -f /data/guest_audio.flag ]; then
         # ONEOS_GUEST_HOTWORD_KEEP=1 keeps all of it.
         hotword_off() {
             g=com.google.android.googlequicksearchbox
-            o=$(/system/bin/sh /data/oneos_genv.sh /system/bin/cmd appops set $g RECORD_AUDIO_HOTWORD ignore 2>&1 | tr -s " \n" " " | head -c 80)
-            # Not in ColorOS (coloros22test10, Exynos S22 Homak 2a7d158b): there the removal makes the role controller
-            # grant the fallback assistant, whose AssistantRoleBehavior.grantAsUser calls
-            # VoiceInteractionManager.clearReadScreenContextRequestDeniedCount() on a null manager, and system_server
-            # died 70 s in (FATAL EXCEPTION IN SYSTEM PROCESS: RoleControllerService). The app op, the empty voice
-            # interaction service and Bixby wake-up off still apply there.
-            # 0.5.58 (S23 HyperOS 4 683c420d): the same crash 9 s into system_server when the removal landed before
-            # VoiceInteractionManagerService was published; so only once that service is up (the 30 s re-check
-            # removes it later).
-            [ -e /system/framework/oplus-services.jar ] ||
-                ! /system/bin/sh /data/oneos_genv.sh /system/bin/service check voiceinteraction 2>/dev/null | grep -q ": found" ||
-                /system/bin/sh /data/oneos_genv.sh /system/bin/cmd role remove-role-holder --user 0 android.app.role.ASSISTANT $g >/dev/null 2>&1
-            /system/bin/sh /data/oneos_genv.sh /system/bin/settings put secure voice_interaction_service "" >/dev/null 2>&1
-            /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 com.samsung.android.bixby.wakeup >/dev/null 2>&1
-            /system/bin/sh /data/oneos_genv.sh /system/bin/am force-stop $g >/dev/null 2>&1
+            o=$(timeout -k 2 5 /system/bin/sh /data/oneos_genv.sh /system/bin/cmd appops set $g RECORD_AUDIO_HOTWORD ignore 2>&1 | tr -s " \n" " " | head -c 80)
+            timeout -k 2 5 /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 com.samsung.android.bixby.wakeup >/dev/null 2>&1
+            # Keep manual Assistant/Gemini (long-press power) working by leaving voice_interaction_service
+            # and ASSISTANT role intact unless an actual DSP/HAL crash reason ($1) was detected.
+            if [ -n "${1:-}" ]; then
+                [ -e /system/framework/oplus-services.jar ] ||
+                    ! timeout -k 2 5 /system/bin/sh /data/oneos_genv.sh /system/bin/service check voiceinteraction 2>/dev/null | grep -q ": found" ||
+                    timeout -k 2 5 /system/bin/sh /data/oneos_genv.sh /system/bin/cmd role remove-role-holder --user 0 android.app.role.ASSISTANT $g >/dev/null 2>&1
+                timeout -k 2 5 /system/bin/sh /data/oneos_genv.sh /system/bin/settings put secure voice_interaction_service "" >/dev/null 2>&1
+                timeout -k 2 5 /system/bin/sh /data/oneos_genv.sh /system/bin/am force-stop $g >/dev/null 2>&1
+            fi
         }
         # 0.5.51 (S22 Ultra Exynos 3c03380f, 0.5.50): at every start, not only while /data/oneos_hotword_off.log is
         # missing. That file was left in the guest data by a 0.5.49 session (its rule was the app op alone), so the
@@ -1866,6 +1879,7 @@ if [ -f /data/guest_audio.flag ]; then
             KALAMA_HW=1
             echo "$(date +%T) voice wake-up off by default in the guest (Hey Google DSP hotword, assistant role, Bixby wake-up), re-checked every 30 s" | tee -a /data/oneos_hotword_off.log
         fi
+        setprop log.tag.BTAudioProviderSession_2_1 SILENT
         miss=0; r=0; last=0; qc=0
         while [ -f /data/guest_audio.flag ]; do
             sleep 3
@@ -1880,42 +1894,33 @@ if [ -f /data/guest_audio.flag ]; then
             # the Google app can set the voice assistant up again, and the off file written above keeps the check
             # below from ever running. On kalama the state set at the start is checked every 30 s and restored when it drifted.
             if [ "${KALAMA_HW:-0}" = 1 ] && [ $((qc % 10)) -eq 5 ]; then
-                vis=$(/system/bin/sh /data/oneos_genv.sh /system/bin/settings get secure voice_interaction_service 2>/dev/null)
-                hop=$(/system/bin/sh /data/oneos_genv.sh /system/bin/cmd appops get com.google.android.googlequicksearchbox RECORD_AUDIO_HOTWORD 2>/dev/null)
-                # 0.5.59: the assistant role too. hotword_off leaves it until the voice interaction service is published
-                # (S23 HyperOS 683c420d), so a start that came before it is finished here (also on the Exynos 2200).
-                ast=$(/system/bin/sh /data/oneos_genv.sh /system/bin/cmd role get-role-holders --user 0 android.app.role.ASSISTANT 2>/dev/null)
-                # 0.5.66 (owner, A36 Pixel 18 12-10, 0.5.65 on every guest: the Google app force-stopped every 31 s, 90 times
-                # in one session, heat and jank): the Pixel role controller gives the assistant role straight back to the
-                # Google app after each removal, so a drift in the role alone ran hotword_off every 30 s. With the voice
-                # interaction service empty and the hotword app op ignored nothing can listen; the role alone is tried
-                # once per session, never again.
-                rdrift=0
-                [ ! -e /system/framework/oplus-services.jar ] && echo "$ast" | grep -q googlequicksearchbox && [ "${HW_ROLE_TRIED:-0}" = 0 ] && rdrift=1
-                if { [ -n "$vis" ] && [ "$vis" != null ]; } || ! echo "$hop" | grep -q ignore || [ $rdrift = 1 ]; then
-                    [ $rdrift = 1 ] && HW_ROLE_TRIED=1
+                hop=$(timeout -k 2 5 /system/bin/sh /data/oneos_genv.sh /system/bin/cmd appops get com.google.android.googlequicksearchbox RECORD_AUDIO_HOTWORD 2>/dev/null)
+                if [ -n "$hop" ] && ! echo "$hop" | grep -q ignore; then
                     hotword_off
-                    echo "$(date +%T) voice wake-up was set up again (voice_interaction_service [$vis], assistant [$ast], $(echo "$hop" | head -c 60)): off again" | tee -a /data/oneos_hotword_off.log
+                    echo "$(date +%T) hotword appop drifted ($(echo "$hop" | head -c 60)): RECORD_AUDIO_HOTWORD=ignore restored (manual assistant kept)" | tee -a /data/oneos_hotword_off.log
                 fi
             fi
-            if [ $((qc % 10)) -eq 0 ] && [ ! -f /data/oneos_hotword_off.log ] && [ "${ONEOS_GUEST_HOTWORD_KEEP:-0}" != 1 ] &&
-               logcat -d -b main -s COSR:I 2>/dev/null | grep -q "state(0) service(avs/audio)" &&
-               logcat -d -b main -s PAL:I COSR:I 2>/dev/null | grep -E "SoundTriggerEngineGsl: StartRecognition|state\(0\) service\(avs/audio\)" |
+            _cosr_t="$(($(date +%s) - 40)).000"
+            if [ $((qc % 10)) -eq 0 ] && [ "${COSR_HW_OFF:-0}" != 1 ] && [ "${ONEOS_GUEST_HOTWORD_KEEP:-0}" != 1 ] &&
+               timeout -k 2 5 logcat -d -b main -T "$_cosr_t" -s COSR:I 2>/dev/null | grep -q "state(0) service(avs/audio)" &&
+               timeout -k 2 5 logcat -d -b main -T "$_cosr_t" -s PAL:I COSR:I 2>/dev/null | grep -E "SoundTriggerEngineGsl: StartRecognition|state\(0\) service\(avs/audio\)" |
                    grep -A1 "StartRecognition" | grep -q "state(0) service(avs/audio)"; then
-                hotword_off
-                echo "$(date +%T) Qualcomm ADSP audio domain went down right after a voice wake-up recognition start: Hey Google DSP hotword off" | tee /data/oneos_hotword_off.log
+                COSR_HW_OFF=1
+                hotword_off "cosr_adsp"
+                echo "$(date +%T) Qualcomm ADSP audio domain went down right after a voice wake-up recognition start: Hey Google DSP hotword off" | tee -a /data/oneos_hotword_off.log
             fi
             # 0.5.59 (A34 HyperOS 7ed8f4f8: no sound all session): an audioserver that came up while the audio HAL was
             # still restarting registered without an audio policy manager (dumpsys: AudioPolicyManager: 0x0, no output
             # thread) and nothing restarted it. Checked every 30 s, twice a session at most: then the same restart.
             nopol=0
             if [ $((qc % 10)) -eq 7 ] && [ "${npr:-0}" -lt 2 ] && alive $as &&
-               dumpsys media.audio_policy 2>/dev/null | grep -q "^AudioPolicyManager: 0x0"; then
+               timeout -k 2 5 dumpsys media.audio_policy 2>/dev/null | grep -q "^AudioPolicyManager: 0x0"; then
                 sleep 10
-                dumpsys media.audio_policy 2>/dev/null | grep -q "^AudioPolicyManager: 0x0" && nopol=1
+                timeout -k 2 5 dumpsys media.audio_policy 2>/dev/null | grep -q "^AudioPolicyManager: 0x0" && nopol=1
             fi
             if ! alive $as; then why="died"
             elif [ "$(owner)" != "$as" ]; then why="media.audio_policy taken"
+            elif ! flinger_ok; then why="media.audio_flinger gone"
             elif [ $nopol = 1 ]; then why="up without an audio policy manager (no outputs)"; npr=$((${npr:-0} + 1)); miss=1
             else miss=0; continue; fi
             miss=$((miss + 1)); [ $miss -lt 2 ] && continue
@@ -1946,8 +1951,8 @@ if [ -f /data/guest_audio.flag ]; then
             # guest system died). Its HAL leaves no tombstone, so the error line in the main log is the sign.
             hw=""
             if [ ! -f /data/oneos_hotword_off.log ]; then
-                if logcat -d -b crash 2>/dev/null | grep -q "(vts_load_sound_model+"; then hw=vts_load_sound_model
-                elif logcat -d -b main -s sound_trigger_hw_default:E 2>/dev/null | grep -q "VOW_SET_SPEAKER_MODEL ERR"; then hw=mtk_load_sound_model
+                if timeout -k 2 5 logcat -d -b crash 2>/dev/null | grep -q "(vts_load_sound_model+"; then hw=vts_load_sound_model
+                elif timeout -k 2 5 logcat -d -b main -s sound_trigger_hw_default:E 2>/dev/null | grep -q "VOW_SET_SPEAKER_MODEL ERR"; then hw=mtk_load_sound_model
                 fi
             fi
             if [ -n "$hw" ]; then
@@ -3498,6 +3503,8 @@ if [ "$DT2W" = 1 ] && command -v getevent >/dev/null 2>&1 && { [ -w /sys/class/s
                     : > /data/oneos_himax_aot.$t
                     log "$t: Himax TDDI (himax_tp): aot_enable,0 for the session (LPM holds lcd_rst high across panel_reset_lp11); keeper still runs 1,0/2,1 for zero-flash FW reload on wake"
                 fi
+            elif [ -w $T/cmd ] && grep -qw aot_enable $T/cmd_list 2>/dev/null; then
+                echo aot_enable,1 > $T/cmd 2>/dev/null && log "$t: aot_enable,1 sent (result: $(cat $T/cmd_result 2>/dev/null))"
             fi
             # KEY_WAKEUP (143) among its keys: bit 15 of the third word from the end.
             set -- $(cat $I/capabilities/key 2>/dev/null)
@@ -3531,10 +3538,14 @@ if [ "$DT2W" = 1 ] && command -v getevent >/dev/null 2>&1 && { [ -w /sys/class/s
             d=Off; [ -r "$c" ] && read -r d < "$c"
             if [ $FOLD = 1 ] && { [ $VIVO_IMG = 1 ] || [ $OPLUS_IMG = 1 ]; } && [ -r "$c" ]; then [ "$d" != Off ]; return; fi
             l=0; read -r l < "$b"
-            [ "$d" != Off ] || [ "$l" != 0 ]
+            if [ "$l" != 0 ]; then return 0; fi
+            # At minimum slider brightness (screen_brightness=1), panel0-backlight/brightness
+            # can read 0 while the display is ON; bl_power=0 and dpms!=Off distinguish ON from OFF.
+            bp=4; [ -r "${b%/brightness}/bl_power" ] && read -r bp < "${b%/brightness}/bl_power"
+            [ "$bp" = 0 ] && [ "$d" != Off ]
         }
         F=""
-        for t in $IDS; do if lit $t; then eval ON_$t=1 L_$t=1; else eval ON_$t=0 L_$t=0; fi; done
+        for t in $IDS; do if lit $t; then eval ON_$t=1 L_$t=1; else eval _eon=\$EON_$t; _ce=$(cat /sys/class/sec/$t/enabled 2>/dev/null); if [ "$_ce" = "$_eon" ]; then eval ON_$t=1 L_$t=0; else eval ON_$t=0 L_$t=0; fi; fi; done
         [ $FOLD = 1 ] && { if [ $L_tsp1 = 1 ]; then F=0; elif [ $L_tsp2 = 1 ]; then F=1; fi; }
         log "keeping:$IDS (fold $FOLD, folded ${F:-unknown}); panels lit:$(for t in $IDS; do eval echo -n \" $t=\$ON_$t\"; done)"
         in_call() {
@@ -3664,8 +3675,12 @@ if [ "$DT2W" = 1 ] && command -v getevent >/dev/null 2>&1 && { [ -w /sys/class/s
             getevent -l /dev/input/$ev > $P 2>/dev/null &
             g=$!
             eval GP_$1=$g
+            LAST_WK=0
             ( while read -r a k v; do
                   [ "$k" = KEY_WAKEUP ] && [ "$v" = DOWN ] || continue
+                  _now=$(date +%s)
+                  [ $((_now - LAST_WK)) -ge 2 ] || continue
+                  LAST_WK=$_now
                   if [ $LIDF = 1 ]; then
                       # The panel not in use: inner while folded, cover while open.
                       lv=u; { read -r lv < $LF; } 2>/dev/null
@@ -3778,7 +3793,19 @@ if [ "$DT2W" = 1 ] && command -v getevent >/dev/null 2>&1 && { [ -w /sys/class/s
             CH=""; LC=""
             for t in $IDS; do
                 if lit $t; then l=1; else l=0; fi
-                s=$l; [ "${D:-0}" = 1 ] && s=0; [ "${D:-0}" = 2 ] && s=1
+                s=$l
+                if [ "${D:-0}" = 1 ]; then
+                    if [ $l = 0 ] || [ $OPLUS_IMG = 1 ] || [ $VIVO_IMG = 1 ]; then
+                        s=0
+                    else
+                        eval _bl_p=\$B_$t
+                        _bl_v=$(cat "$_bl_p" 2>/dev/null)
+                        case "$_bl_v" in *[!0-9]*) _bl_v=0 ;; esac
+                        [ -n "$_bl_v" ] || _bl_v=0
+                        if [ "$_bl_v" -le 15 ]; then s=0; else setaod 0; fi
+                    fi
+                fi
+                [ "${D:-0}" = 2 ] && s=1
                 eval o=\$ON_$t ol=\$L_$t
                 [ $l = $ol ] || { eval L_$t=$l; LC=1; }
                 if [ $s = $o ]; then
@@ -3874,13 +3901,18 @@ if [ "$DT2W" = 1 ] && command -v getevent >/dev/null 2>&1 && { [ -w /sys/class/s
             if [ $HC -ge 8 ]; then
                 HC=0
                 for t in $IDS; do
-                    eval s=\$ON_$t
-                    [ "$s" = 1 ] && [ ! -f /data/oneos_dt2w_armed.$t ] || continue
-                    [ "$(cat /sys/class/sec/$t/enabled 2>/dev/null)" = 0 ] || { eval HO_$t=; continue; }
+                    eval s=\$ON_$t retry=\$WR_$t
+                    [ "$s" = 1 ] && [ "${retry:-0}" -eq 0 ] || continue
+                    _ce=$(cat /sys/class/sec/$t/enabled 2>/dev/null)
+                    _ci=$(cat /sys/class/sec/$t/input/enabled 2>/dev/null)
+                    eval _eon=\$EON_$t
+                    if [ "$_ce" = "$_eon" ] && [ "$_ci" != 0 ]; then eval HO_$t=; continue; fi
+                    rm -f /data/oneos_dt2w_armed.$t
+                    disarm $t
                     tsp_on /sys/class/sec/$t
                     tsp_read $t
                     eval ho=\$HO_$t
-                    [ -n "$ho" ] || log "$t: touch IC off under a lit panel, guest awake: switched on (enabled=$e)"
+                    [ -n "$ho" ] || log "$t: touch IC not active (${_ce:-?}/${_ci:-?}) under a lit panel, guest awake: switched on (enabled=$e)"
                     eval HO_$t=1
                 done
             fi
@@ -4557,6 +4589,88 @@ esac
 # stream nudge above. Do not dispatch synthetic media keys or overwrite the user's
 # stream volume: the guest shell has no supported active-A2DP setter, and forcing
 # play/pause or volume=7 caused unwanted playback/volume reduction.
+
+# Allow com.oneos.chargecap QS tile to toggle Samsung's 80%/100% battery charge cap
+chmod 666 /sys/class/power_supply/battery/batt_full_capacity 2>/dev/null || true
+
+# Auto-start Shizuku (root) inside PixelOS 17 mount namespace after boot
+(
+    echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+    _si=0
+    while [ $_si -lt 90 ]; do
+        if [ "$(getprop sys.boot_completed)" = 1 ] && service check package 2>/dev/null | grep -q ": found"; then
+            sleep 3
+            _sapk=$(/system/bin/pm path moe.shizuku.privileged.api 2>/dev/null | sed "s/^package://" | head -n 1)
+            _self_mnt=$(/system/bin/readlink /proc/self/ns/mnt 2>/dev/null)
+            _srun=""
+            for _sp in $(/system/bin/pidof shizuku_server 2>/dev/null); do
+                if [ "$(/system/bin/readlink "/proc/$_sp/ns/mnt" 2>/dev/null)" = "$_self_mnt" ]; then
+                    _srun="$_sp"
+                    break
+                fi
+            done
+            if [ -n "$_sapk" ] && [ -z "$_srun" ]; then
+                _slib="${_sapk%/*}/lib/arm64"
+                unset LD_LIBRARY_PATH LD_PRELOAD
+                exec /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH="$_sapk" /system/bin/app_process -Djava.library.path="$_slib" /system/bin --nice-name=shizuku_server rikka.shizuku.server.ShizukuService </dev/null >/data/local/tmp/shizuku.log 2>&1
+            fi
+            break
+        fi
+        sleep 2
+        _si=$((_si + 1))
+    done
+) </dev/null >/dev/null 2>&1 &
+
+
+# Start PixelOS 17 lmkd in its own mount namespace backed by a guest-private
+# tmpfs (/data/oneos_lmkd) so the bind to /dev/socket/lmkd stays in-namespace.
+if [ -x /data/oneos_bin/lmkd_sock_wrap ] && [ -x /system/bin/lmkd ]; then
+    _orig_lmkd_ino=$(stat -c "%d:%i" /dev/socket/lmkd 2>/dev/null || true)
+    mkdir -p /data/oneos_lmkd
+    $BB mount -t tmpfs -o mode=0755 tmpfs /data/oneos_lmkd 2>/dev/null || true
+    ONEOS_LMKD_DIR=/data/oneos_lmkd /data/oneos_bin/lmkd_sock_wrap /system/bin/lmkd >/data/lmkd.log 2>&1 &
+    _lmkd_pid=$!
+    _li=0
+    while [ $_li -lt 50 ]; do
+        kill -0 "$_lmkd_pid" 2>/dev/null || break
+        if [ -S /data/oneos_lmkd/sock/lmkd ]; then
+            _new_lmkd_ino=$(stat -c "%d:%i" /data/oneos_lmkd/sock/lmkd 2>/dev/null || true)
+            if [ -n "$_new_lmkd_ino" ] && [ "$_new_lmkd_ino" != "$_orig_lmkd_ino" ]; then
+                if $BB mount --bind /data/oneos_lmkd/sock/lmkd /dev/socket/lmkd 2>/dev/null; then
+                    _cur_lmkd_ino=$(stat -c "%d:%i" /dev/socket/lmkd 2>/dev/null || true)
+                    if [ "$_cur_lmkd_ino" = "$_new_lmkd_ino" ]; then
+                        echo "[Pivoted Root] Guest lmkd ($_lmkd_pid) bound at /dev/socket/lmkd (ino $_orig_lmkd_ino -> $_new_lmkd_ino)"
+                        _h_lmkd=$(getprop init.svc_debug_pid.lmkd 2>/dev/null)
+                        if [ -n "$_h_lmkd" ] && [ "$_h_lmkd" != "$_lmkd_pid" ]; then
+                            kill -STOP "$_h_lmkd" 2>/dev/null && echo "[Pivoted Root] Paused host lmkd ($_h_lmkd)"
+                        fi
+                    else
+                        echo "[Pivoted Root] WARNING: /dev/socket/lmkd inode did not change ($_cur_lmkd_ino); keeping host lmkd running"
+                    fi
+                else
+                    echo "[Pivoted Root] WARNING: bind mount of /data/oneos_lmkd/sock/lmkd failed; keeping host lmkd running"
+                fi
+                break
+            fi
+        fi
+        sleep 0.1
+        _li=$((_li + 1))
+    done
+fi
+
+if [ -f /data/oneos_bin/wacom_sleep_guard.sh ]; then
+    /system/bin/sh /data/oneos_bin/wacom_sleep_guard.sh </dev/null >/dev/null 2>&1 &
+    echo "[Pivoted Root] Launched wacom_sleep_guard.sh ($!)"
+fi
+
+if [ -f /data/system/oneos_fp_enroll_once ]; then
+    rm -f /data/system/oneos_fp_enroll_once
+    : > /data/system/oneos_guest_fp_own
+    chown 1000:1000 /data/system/oneos_guest_fp_own 2>/dev/null
+    chmod 644 /data/system/oneos_guest_fp_own 2>/dev/null
+    $BB chcon u:object_r:system_data_file:s0 /data/system/oneos_guest_fp_own 2>/dev/null
+    echo "[Pivoted Root] Armed one-shot oneos_guest_fp_own for fingerprint enrollment"
+fi
 
 echo "[Pivoted Root] Launching guest Zygote & SystemServer via zygote_exec..."
 if [ -f /data/oneos_root/enabled ]; then

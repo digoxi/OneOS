@@ -502,6 +502,7 @@ FULLLOGS_STATE="$STAGE/data/oneos_bootui/full_logs"
 GUEST_ANIM_REQ="$STAGE/data/user/0/com.fahadali.oneos.guest/files/oneos_anim_level"
 ANIM_STATE="$STAGE/data/oneos_bootui/anim_level"
 rm -f "$GUEST_RETURN_REQ" "$GUEST_RESTART_REQ" "$GUEST_FULLLOGS_REQ" "$GUEST_ANIM_REQ"
+rm -rf "$STAGE/return_in_progress" "$STAGE/return_watcher.tok"
 # An earlier session's mark (it would make this session's report look like full logs were on).
 rm -f "$STAGE/full_logs_mid.log" "$STAGE/full_logs_keep" "$STAGE/logcat_cut"
 # One UI's protected state, recorded now and compared by return_to_oneui.sh:
@@ -1149,6 +1150,7 @@ if [ -r "$CHB/current_now" ]; then
         tail -n 200 "$STAGE/charge_watch.log" > "$STAGE/charge_watch.log.tmp" 2>/dev/null && mv -f "$STAGE/charge_watch.log.tmp" "$STAGE/charge_watch.log" 2>/dev/null || true
     fi
     CHB="$CHB" FULL="${ONEOS_FULL_LOGS:-0}" $BB setsid $BB timeout 7200 $BB sh -c '
+        echo 0 > /proc/self/oom_score_adj 2>/dev/null
         echo "=== $(date "+%F %T") session (charge_watch): status charging_type direct current(mA) voltage(mV) temp"
         while :; do
             st=$(cat "$CHB/status" 2>/dev/null); ty=$(cat "$CHB/charging_type" 2>/dev/null)
@@ -1260,23 +1262,150 @@ echo "Host USB debugging: $([ "$HOST_ADB" = 1 ] && echo on || echo off)"
 if [ "$HOST_ADB" = 1 ] && ! ps -ef 2>/dev/null | grep -v grep | grep -q "adb_watchdog.sh"; then
     cat > /data/local/tmp/adb_watchdog.sh <<'ADBW'
 #!/system/bin/sh
-# Watchdog for the host adbd, which is the only way into the phone while the guest
-# is up. Two failure modes are handled:
-#   1. adbd simply died -> ask init to start it again.
-#   2. adbd is alive but the USB gadget lost the adb function. The guest's own
-#      UsbService rewrites sys.usb.config during boot, and a plain setprop is a
-#      no-op in that state, so the gadget has to be re-applied by toggling it.
+echo 0 > /proc/self/oom_score_adj 2>/dev/null
+# Watchdog for adbd while the guest is up.
+# - During boot (before service.bootanim.exit=1): keeps host adbd alive.
+# - Once PixelOS 17 is booted: hands USB + TCP adbd over to PixelOS's own
+#   /apex/com.android.adbd/bin/adbd in the guest mount namespace so scrcpy,
+#   Shizuku, and app_process tools load PixelOS 17's framework.jar instead of
+#   One UI 8's. Falls back to host adbd if guest adbd fails 3 times or on return.
 LOG=/data/local/tmp/adb_watchdog.log
+STAGE=/data/local/tmp/oneos
+G_LOG="$STAGE/data/oneos_guest_adbd.log"
+G_PIDFILE="$STAGE/data/oneos_guest_adbd.pid"
 last_toggle=0
+guest_fails=0
+guest_fallback=0
+
+find_guest_pid() {
+    gns=$(cat "$STAGE/guest_mntns" 2>/dev/null)
+    [ -n "$gns" ] || return 1
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        [ "$(readlink "$p/ns/mnt" 2>/dev/null)" = "$gns" ] || continue
+        if [ -r "$p/cmdline" ] && tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'system_server'; then
+            echo "$pid"
+            return 0
+        fi
+    done
+    return 1
+}
+
+guest_adbd_alive() {
+    gpid=$(cat "$G_PIDFILE" 2>/dev/null)
+    case "$gpid" in ""|*[!0-9]*) return 1 ;; esac
+    kill -0 "$gpid" 2>/dev/null || return 1
+    tr '\0' ' ' < "/proc/$gpid/cmdline" 2>/dev/null | grep -q '/adbd'
+}
+
+stop_guest_adbd() {
+    gpid=$(cat "$G_PIDFILE" 2>/dev/null)
+    rm -f "$G_PIDFILE"
+    case "$gpid" in ""|*[!0-9]*) return 0 ;; esac
+    if tr '\0' ' ' < "/proc/$gpid/cmdline" 2>/dev/null | grep -q '/adbd' &&
+       [ "$(readlink "/proc/$gpid/ns/mnt" 2>/dev/null)" != "$(readlink /proc/1/ns/mnt 2>/dev/null)" ]; then
+        kill -9 "$gpid" 2>/dev/null || true
+        rm -f /dev/socket/adbd 2>/dev/null || true
+    fi
+}
+
+start_guest_adbd() {
+    ss_pid=$(find_guest_pid) || return 1
+    nsenter -t "$ss_pid" -m -- /system/bin/sh -c '
+        [ -x /apex/com.android.adbd/bin/adbd ] || exit 1
+        if [ -d /data/misc/adb ]; then
+            chown 1000:2000 /data/misc/adb 2>/dev/null || true
+            chmod 02755 /data/misc/adb 2>/dev/null || true
+            chcon u:object_r:adb_keys_file:s0 /data/misc/adb 2>/dev/null || true
+        fi
+        if [ -f /data/misc/adb/adb_keys ]; then
+            chown 1000:2000 /data/misc/adb/adb_keys 2>/dev/null || true
+            chmod 0644 /data/misc/adb/adb_keys 2>/dev/null || true
+            chcon u:object_r:adb_keys_file:s0 /data/misc/adb/adb_keys 2>/dev/null || true
+        fi
+        mkdir -p /data/local/tmp 2>/dev/null || true
+        chown 2000:2000 /data/local/tmp 2>/dev/null || true
+        chmod 771 /data/local/tmp 2>/dev/null || true
+        if [ -x /system/xbin/su ] && [ -f /data/oneos_root/enabled ]; then
+            /system/xbin/su --oneos-grant com.android.shell >/dev/null 2>&1 || true
+        fi
+    ' || return 1
+
+    setprop ctl.stop adbd 2>/dev/null
+    sleep 1
+    hns=$(readlink /proc/1/ns/mnt 2>/dev/null)
+    for p in $(pidof adbd 2>/dev/null); do
+        if [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$hns" ]; then
+            kill -9 "$p" 2>/dev/null || true
+        fi
+    done
+    sleep 0.3
+
+    nsenter -t "$ss_pid" -m -- /system/bin/sh -c '
+        if [ -f /data/system/environ/classpath ]; then
+            while read -r kw name value; do
+                [ "$kw" = "export" ] && [ -n "$name" ] && export "$name=$value"
+            done < /data/system/environ/classpath
+        fi
+        unset ANDROID_SOCKET_adbd
+        export PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/vendor/bin:/apex/com.android.adbd/bin
+        export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_STORAGE=/storage EXTERNAL_STORAGE=/sdcard TMPDIR=/data/local/tmp
+        if [ -x /data/oneos_bin/adbd_sock_wrap ]; then
+            exec /data/oneos_bin/adbd_sock_wrap /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0
+        else
+            exec /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0
+        fi
+    ' </dev/null >> "$G_LOG" 2>&1 &
+    new_pid=$!
+    echo "$new_pid" > "$G_PIDFILE"
+    sleep 2
+    if guest_adbd_alive; then
+        echo "$(date) started guest adbd pid=$new_pid (ss=$ss_pid)" >> "$LOG"
+        return 0
+    fi
+    rm -f "$G_PIDFILE"
+    return 1
+}
+
 while true; do
     sleep 10
     st=$(getprop init.svc.adbd)
     usb=$(getprop sys.usb.state)
     cfg=$(getprop sys.usb.config)
-    if [ "$st" != "running" ]; then
-        setprop ctl.start adbd 2>/dev/null
-        echo "$(date) restarted adbd (was: $st, usb.state=$usb, usb.config=$cfg)" >> "$LOG"
+    guest_ready=0
+    if [ "$guest_fallback" = 0 ] && [ -s "$STAGE/guest_mntns" ] && [ ! -f "$STAGE/data/oneos_rec_stop" ] && [ "$(getprop service.bootanim.exit 2>/dev/null)" = "1" ]; then
+        guest_ready=1
     fi
+
+    if [ "$guest_ready" = 1 ]; then
+        if [ "$st" = "running" ]; then
+            setprop ctl.stop adbd 2>/dev/null
+            echo "$(date) stopped host adbd while guest adbd is active" >> "$LOG"
+        fi
+        if ! guest_adbd_alive; then
+            if start_guest_adbd; then
+                guest_fails=0
+            else
+                guest_fails=$((guest_fails + 1))
+                echo "$(date) guest adbd start failed ($guest_fails/3)" >> "$LOG"
+                if [ "$guest_fails" -ge 3 ]; then
+                    guest_fallback=1
+                    setprop ctl.start adbd 2>/dev/null
+                    echo "$(date) falling back to host adbd" >> "$LOG"
+                fi
+            fi
+        fi
+    else
+        if guest_adbd_alive; then
+            stop_guest_adbd
+            echo "$(date) stopped guest adbd (return/not ready), restoring host adbd" >> "$LOG"
+        fi
+        if [ "$st" != "running" ]; then
+            setprop ctl.start adbd 2>/dev/null
+            echo "$(date) restarted adbd (was: $st, usb.state=$usb, usb.config=$cfg)" >> "$LOG"
+        fi
+    fi
+
     case "$cfg" in
         *adb*) ;;
         *)
@@ -1297,7 +1426,12 @@ while true; do
                 sleep 1
                 setprop sys.usb.config rndis,adb 2>/dev/null
                 sleep 2
-                setprop ctl.start adbd 2>/dev/null
+                if [ "$guest_ready" = 1 ]; then
+                    stop_guest_adbd
+                    start_guest_adbd || setprop ctl.start adbd 2>/dev/null
+                else
+                    setprop ctl.start adbd 2>/dev/null
+                fi
             fi
             ;;
     esac
@@ -1320,6 +1454,7 @@ fi
 if ! ps -ef 2>/dev/null | grep -v grep | grep -q "ims_watchdog.sh"; then
     cat > /data/local/tmp/ims_watchdog.sh <<'IMSW'
 #!/system/bin/sh
+echo 0 > /proc/self/oom_score_adj 2>/dev/null
 LOG=/data/local/tmp/ims_watchdog.log
 while true; do
     sleep 60
@@ -1421,7 +1556,7 @@ setprop persist.sys.oplus.aotcrash_controller_enabled false 2>/dev/null
 # language tag (en-US, zh-Hans-CN): the file may come from an older stage.
 # Without one (a fresh stage): One UI's current language, its system_locales.
 # persist.sys.locale is only One UI's boot default and can differ: run 41 got
-# another language (the guest booted in it) while One UI showed en-GB,en-US. One UI's
+# ar-SA (the guest booted in Arabic) while One UI showed en-GB,en-US. One UI's
 # framework still runs here, so settings answers.
 GL=$(head -n 1 "$STAGE/guest_locale" 2>/dev/null) GLW="saved guest locale"
 case "$GL" in
@@ -1520,7 +1655,7 @@ esac
 case "$HMD" in 0|1) echo "$HMD" ;; *) echo "" ;; esac > "$STAGE/host_mobile_data"
 # One UI's preferred (attach) APN per SIM slot, for guest_prepare.sh (guest
 # attach APN, a Pixel guest only: guards.txt without oplus-services_patched.jar).
-# Runs 41 and 42: SIM 2 attached with the carrier's web1 in the guest and fell to 3G;
+# Runs 41 and 42: SIM 2 attached with mobily's web1 in the guest and fell to 3G;
 # One UI uses web2. Read only, from One UI's telephony provider (root's content
 # queries): one "slot mcc mnc apn" line per SIM that has one, nothing when the
 # provider gives no answer (the guest then keeps its own). ONEOS_GUEST_APN=0
@@ -1673,7 +1808,20 @@ sort -u -o "$STAGE/host_softdog_nodes" "$STAGE/host_softdog_nodes" 2>/dev/null
 [ -s "$STAGE/host_softdog_nodes" ] || rm -f "$STAGE/host_softdog_nodes"
 [ -n "$SF_FROZEN" ] || kill -9 $(pidof surfaceflinger) 2>/dev/null || true
 kill -9 $(pidof bootanimation) 2>/dev/null || true
+# Thaw frozen One UI app cgroups (v1 /dev/freezer & v2 cgroup.freeze) around SIGKILL
+# so frozen host apps actually exit instead of staying in D state holding GPU/ZRAM.
+for _fz in /dev/freezer/*/freezer.state /sys/fs/cgroup/freezer/*/freezer.state; do
+    [ -w "$_fz" ] && echo THAWED > "$_fz" 2>/dev/null || true
+done
+for _hp in $(pidof app_process64 app_process32 2>/dev/null); do
+    _cg=$(awk -F: '$1 == "0" { print $3; exit }' "/proc/$_hp/cgroup" 2>/dev/null)
+    case "$_cg" in /*) [ -w "/sys/fs/cgroup$_cg/cgroup.freeze" ] && echo 0 > "/sys/fs/cgroup$_cg/cgroup.freeze" 2>/dev/null || true ;; esac
+done
 kill -9 $(pidof app_process64) 2>/dev/null || true
+kill -9 $(pidof app_process32) 2>/dev/null || true
+for _fz in /dev/freezer/*/freezer.state /sys/fs/cgroup/freezer/*/freezer.state; do
+    [ -w "$_fz" ] && echo THAWED > "$_fz" 2>/dev/null || true
+done
 kill -9 $(pidof zygote_exec) 2>/dev/null || true
 kill -9 $(pidof zygote64) 2>/dev/null || true
 kill -9 $(pidof zygote_secondary) 2>/dev/null || true
@@ -1932,6 +2080,7 @@ for _wl in "$STAGE/net_watch.log" "$STAGE/apex_watch.log"; do
     fi
 done
 $BB sh -c "
+    echo 0 > /proc/self/oom_score_adj 2>/dev/null
     n=0; prev_net=''; prev_apex=''
     while [ -f $STAGE/rootfs/system/build.prop ]; do
         n=\$((n + 1))
@@ -2358,13 +2507,21 @@ if [ -z "$BT_FRAG" ]; then
     BT_SKUFRAG=$(grep -l -s "vendor.samsung.hardware.bluetooth.audio" ${BT_SKU:+"/vendor/etc/vintf/manifest_${BT_SKU}.xml"} \
         /odm/etc/vintf/manifest*.xml /odm/etc/vintf/manifest/*.xml 2>/dev/null | head -n 1)
 fi
+BT_BIN="$STAGE/oneos_btaudio"
+BT_HIDL=0
 if [ "${ONEOS_GUEST_BT_AUDIO_BRIDGE:-1}" != 1 ]; then
     BT_WHY="off (ONEOS_GUEST_BT_AUDIO_BRIDGE=$ONEOS_GUEST_BT_AUDIO_BRIDGE)"
 elif [ ! -f "$STAGE/oneos_btaudio" ] || [ -L "$STAGE/oneos_btaudio" ]; then
     BT_WHY="no oneos_btaudio in the stage"
 elif [ -z "$BT_FRAG" ] && [ -n "$BT_SKUFRAG" ] && ! grep -qs 'ISehBluetoothAudioProviderFactory' "$BT_SKUFRAG" &&
      grep -qs 'ISehBluetoothAudioProvidersFactory' "$BT_SKUFRAG"; then
-    BT_WHY="not started: Samsung's Bluetooth audio HAL on this phone is the older HIDL one ($BT_SKUFRAG), which the bridge cannot serve (no Bluetooth audio in the guest)"
+    if [ -f "$STAGE/oneos_btaudio_hidl" ] && [ ! -L "$STAGE/oneos_btaudio_hidl" ] && chmod 755 "$STAGE/oneos_btaudio_hidl"; then
+        BT_FRAG="$BT_SKUFRAG"
+        BT_BIN="$STAGE/oneos_btaudio_hidl"
+        BT_HIDL=1
+    else
+        BT_WHY="not started: Samsung's Bluetooth audio HAL on this phone is the older HIDL one ($BT_SKUFRAG), which the bridge cannot serve (no Bluetooth audio in the guest)"
+    fi
 elif [ -z "$BT_FRAG" ]; then
     BT_WHY="not needed (no vendor manifest declares Samsung's Bluetooth audio HAL)"
 elif chmod 755 "$STAGE/oneos_btaudio" && [ "$(timeout 5 "$STAGE/oneos_btaudio" --declared "$BTA_AOSP" 2>/dev/null)" = 1 ]; then
@@ -2376,11 +2533,19 @@ elif ! grep -qs 'ISehBluetoothAudioProviderFactory' /vendor/etc/vintf/manifest/*
     BT_WHY="not started: Samsung's Bluetooth audio HAL on this phone is the older HIDL one, which the bridge cannot serve (no Bluetooth audio in the guest)"
 elif [ "$(grep -c '</manifest>' "$BT_FRAG")" != 1 ]; then
     BT_WHY="$BT_FRAG is not one manifest; not started"
-else
-    n=0
-    while [ $n -lt 30 ] && ! timeout 5 service check "$BTA_SEH" 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.5; done
-    if ! timeout 5 service check "$BTA_SEH" 2>/dev/null | grep -q ": found"; then
-        BT_WHY="Samsung's factory was not registered 15 s after the audio HAL restart; not started"
+fi
+n=0
+if [ -z "$BT_WHY" ]; then
+    if [ "$BT_HIDL" = 1 ]; then
+        while [ $n -lt 30 ] && ! timeout 5 lshal 2>/dev/null | grep -q "ISehBluetoothAudioProvidersFactory/default"; do n=$((n + 1)); sleep 0.5; done
+        if ! timeout 5 lshal 2>/dev/null | grep -q "ISehBluetoothAudioProvidersFactory/default"; then
+            BT_WHY="Samsung's HIDL factory was not registered 15 s after the audio HAL restart; not started"
+        fi
+    else
+        while [ $n -lt 30 ] && ! timeout 5 service check "$BTA_SEH" 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.5; done
+        if ! timeout 5 service check "$BTA_SEH" 2>/dev/null | grep -q ": found"; then
+            BT_WHY="Samsung's factory was not registered 15 s after the audio HAL restart; not started"
+        fi
     fi
 fi
 BT_COPY="$STAGE/oneos_bt_vintf.xml"
@@ -2400,19 +2565,24 @@ else
     if grep -q "IBluetoothAudioProviderFactory/default" "$BT_COPY" && $BB mount -o bind,ro "$BT_COPY" "$BT_FRAG"; then
         echo "$BT_FRAG" > "$STAGE/bt_bridge_vintf"
         touch /apex/apex-info-list.xml
-        # The S24 Ultra with the images that play through the vendor's Bluetooth
-        # module (guest_prepare.sh, apm_s24u_module) takes the name back only when
-        # servicemanager says another process registered it (pull request #358).
         BT_WATCH=""
-        case "$(getprop ro.product.model):$(getprop ro.soc.model)" in
-            SM-S928*:SM8650)
-                grep -q -E '^  "image": "(pixel9proxl-komodo|pixelos17-onyx|lineage24-infiniti|infinityx41-findx9u|evox17-garnet|pixel18-panther)",$' "$STAGE/.oneos_stage" 2>/dev/null &&
-                    BT_WATCH=--watch-replacements ;;
-        esac
-        (umask 027; $BB nohup "$STAGE/oneos_btaudio" $BT_WATCH > "$STAGE/oneos_btaudio.log" 2>&1 </dev/null &)
+        if [ "$BT_HIDL" = 1 ]; then
+            $RP -n persist.bluetooth.a2dp_offload.disabled true 2>/dev/null || true
+            (umask 027; echo 0 > /proc/self/oom_score_adj 2>/dev/null; $BB nohup "$BT_BIN" > "$STAGE/oneos_btaudio_hidl.log" 2>&1 </dev/null &)
+        else
+            # The S24 Ultra with the images that play through the vendor's Bluetooth
+            # module (guest_prepare.sh, apm_s24u_module) takes the name back only when
+            # servicemanager says another process registered it (pull request #358).
+            case "$(getprop ro.product.model):$(getprop ro.soc.model)" in
+                SM-S928*:SM8650)
+                    grep -q -E '^  "image": "(pixel9proxl-komodo|pixelos17-onyx|lineage24-infiniti|infinityx41-findx9u|evox17-garnet|pixel18-panther)",$' "$STAGE/.oneos_stage" 2>/dev/null &&
+                        BT_WATCH=--watch-replacements ;;
+            esac
+            (umask 027; echo 0 > /proc/self/oom_score_adj 2>/dev/null; $BB nohup "$BT_BIN" $BT_WATCH > "$STAGE/oneos_btaudio.log" 2>&1 </dev/null &)
+        fi
         n=0
         while [ $n -lt 25 ] && ! timeout 5 service check "$BTA_AOSP" 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
-        echo "Bluetooth audio bridge: $(timeout 5 "$STAGE/oneos_btaudio" --check 2>&1) (manifest: $BT_FRAG; $(head -n 1 "$STAGE/oneos_btaudio.log" 2>/dev/null))"
+        echo "Bluetooth audio bridge: $(timeout 5 "$STAGE/oneos_btaudio" --check 2>&1) (manifest: $BT_FRAG; $(head -n 1 "$STAGE/oneos_btaudio_hidl.log" "$STAGE/oneos_btaudio.log" 2>/dev/null | head -n 1))"
     else
         echo "Bluetooth audio bridge: could not declare the factory over $BT_FRAG; not started"
     fi
@@ -2538,7 +2708,7 @@ if [ "${ONEOS_GUEST_CHARGER_BRIDGE:-1}" = 1 ] &&
     CHARGER_VINTF=1
 fi
 PERF_VINTF=0
-if [ $GUEST_OPLUS = 1 ] && [ "${ONEOS_GUEST_PERF_STUB:-1}" = 1 ] &&
+if [ "${GUEST_OPLUS:-0}" = 1 ] && [ "${ONEOS_GUEST_PERF_STUB:-1}" = 1 ] &&
    ! $BB grep -qF "vendor.oplus.hardware.performance" /vendor/etc/vintf/manifest.xml /vendor/etc/vintf/manifest/*.xml /odm/etc/vintf/manifest.xml /odm/etc/vintf/manifest/*.xml 2>/dev/null; then
     PERF_VINTF=1
 fi
@@ -3286,12 +3456,71 @@ if [ "${ONEOS_GUEST_EXYNOS_PERF:-1}" = 1 ]; then
             esac
         fi
     fi
+    _sw_want=${ONEOS_GUEST_SWAPPINESS:-90}
     if [ -w /proc/sys/vm/swappiness ]; then
         cur_sw=$(ep_trim "$(cat /proc/sys/vm/swappiness 2>/dev/null)")
-        case "$cur_sw" in ''|*[!0-9]*) ;; *)
-            [ "$cur_sw" -gt 40 ] && ep_apply /proc/sys/vm/swappiness 40 "$cur_sw" ;;
+        case "$cur_sw:$_sw_want" in ''|*:*[!0-9]*|*[!0-9]*:*) ;; *)
+            [ "$cur_sw" -gt "$_sw_want" ] && ep_apply /proc/sys/vm/swappiness "$_sw_want" "$cur_sw" ;;
         esac
     fi
+    # Safe ZRAM reconfigure while One UI is stopped (high MemAvailable, low swap used).
+    case "${ONEOS_GUEST_ZRAM_MB:-0}" in
+        ''|0|*[!0-9]*) ;;
+        *)
+            if [ -b /dev/block/zram0 ] && [ -w /sys/block/zram0/disksize ] && [ -w /sys/block/zram0/reset ] &&
+               [ "$(cat /sys/block/zram0/backing_dev 2>/dev/null)" = "none" ] &&
+               [ -x /system/bin/mkswap ] && [ -x /system/bin/swapon ] && [ -x /system/bin/swapoff ]; then
+                _zbytes=$(awk -v m="$ONEOS_GUEST_ZRAM_MB" 'BEGIN { printf "%.0f", m * 1048576 }' 2>/dev/null)
+                _zalgo=${ONEOS_GUEST_ZRAM_ALGO:-}
+                _zcur_bytes=$(cat /sys/block/zram0/disksize 2>/dev/null)
+                _zcur_algos=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)
+                _zactive=0
+                grep -q '^/dev/block/zram0 ' /proc/swaps 2>/dev/null && _zactive=1
+                _zalgo_ok=1
+                if [ -n "$_zalgo" ]; then
+                    case " $_zcur_algos " in
+                        *" $_zalgo "*|*" [$_zalgo] "*) ;;
+                        *) _zalgo_ok=0 ;;
+                    esac
+                fi
+                _zneed=1
+                if [ "$_zactive" = 1 ] && [ "$_zcur_bytes" = "$_zbytes" ]; then
+                    if [ -z "$_zalgo" ]; then
+                        _zneed=0
+                    else
+                        case " $_zcur_algos " in *" [$_zalgo] "*) _zneed=0 ;; esac
+                    fi
+                fi
+                if [ -n "$_zbytes" ] && [ "$_zneed" = 1 ] && [ "$_zalgo_ok" = 1 ]; then
+                    _mem_avail=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+                    _sw_tot=$(awk '/^SwapTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+                    _sw_free=$(awk '/^SwapFree:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+                    _sw_used=$(( ${_sw_tot:-0} - ${_sw_free:-0} ))
+                    if [ "${_mem_avail:-0}" -gt $(( _sw_used + 1048576 )) ]; then
+                        if [ "$_zactive" = 0 ] || /system/bin/swapoff /dev/block/zram0 2>/dev/null; then
+                            echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+                            [ -n "$_zalgo" ] && echo "$_zalgo" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+                            [ -w /sys/block/zram0/max_comp_streams ] && echo 8 > /sys/block/zram0/max_comp_streams 2>/dev/null || true
+                            if echo "$_zbytes" > /sys/block/zram0/disksize 2>/dev/null &&
+                               /system/bin/mkswap /dev/block/zram0 >/dev/null 2>&1 &&
+                               /system/bin/swapon /dev/block/zram0 2>/dev/null; then
+                                echo "ZRAM: zram0 -> ${ONEOS_GUEST_ZRAM_MB} MB ($(cat /sys/block/zram0/comp_algorithm 2>/dev/null))"
+                            else
+                                echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+                                echo "${_zcur_bytes:-4294967296}" > /sys/block/zram0/disksize 2>/dev/null || true
+                                /system/bin/mkswap /dev/block/zram0 >/dev/null 2>&1 || true
+                                /system/bin/swapon /dev/block/zram0 2>/dev/null || true
+                                echo "!!! ZRAM: reconfigure failed, restored previous zram0"
+                            fi
+                        else
+                            echo "ZRAM: swapoff failed, keeping current zram0"
+                        fi
+                    else
+                        echo "ZRAM: skipped (MemAvailable=${_mem_avail:-0}kB, SwapUsed=${_sw_used}kB)"
+                    fi
+                fi
+            fi ;;
+    esac
     if [ -w /sys/kernel/ems/emstune/aio_tuner ] &&
        [ "$(cat /sys/devices/system/cpu/present 2>/dev/null)" = 0-9 ] &&
        grep -q 'mode0 : normal' /sys/kernel/ems/emstune/status 2>/dev/null &&
@@ -5363,6 +5592,10 @@ while true; do
             gdim() {
                 if [ \"\$1\" != --unregister ] && ovl_same \"\$1\" \"\$*\"; then echo \"registered com.android.shell:\$1 (unchanged)\"; return 0; fi
                 _ovr=\$(timeout 30 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_overlay_dimen.dex /system/bin/app_process /system/bin OneOSOverlayDimen \"\$@\" 2>&1 | grep -E '^(registered|failed)' | tail -n 1)
+                if [ -z \"\$_ovr\" ]; then
+                    sleep 2
+                    _ovr=\$(timeout 30 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_overlay_dimen.dex /system/bin/app_process /system/bin OneOSOverlayDimen \"\$@\" 2>&1 | grep -E '^(registered|failed)' | tail -n 1)
+                fi
                 case \"\$_ovr\" in registered*) [ \"\$1\" = --unregister ] || ovl_save \"\$1\" \"\$*\" ;; esac
                 echo \"\$_ovr\"
             }
@@ -5728,6 +5961,19 @@ while true; do
                         else
                             echo \"[UI Activator] fingerprint icon: no panel dpi ('\$XDPI'), pixel_pitch left at \$PPG\"
                         fi ;;
+                    [0-9]*)
+                        SUIR=\"\$SUIR fingerprint icon size (pixel_pitch cached);\"
+                        ;;
+                esac
+                UCOL=\$(timeout 20 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd overlay lookup com.android.systemui com.android.systemui:color/config_udfpsColor 2>/dev/null | tr -d '\r' | head -n 1)
+                case \"\$UCOL\" in
+                    \"\"|\"#00000000\"|\"#0\") ;;
+                    *)
+                        if gxo fabricate --target com.android.systemui --name OneOSNoUdfpsFlash com.android.systemui:color/config_udfpsColor 0x1c 0x00000000 &&
+                           gxo enable --user 0 com.android.shell:OneOSNoUdfpsFlash; then
+                            echo \"[UI Activator] fingerprint icon: ultrasonic udfps flash off (config_udfpsColor=#00000000, was \$UCOL)\"
+                            SUIR=\"\$SUIR udfps color;\"
+                        fi ;;
                 esac
                 if [ ! -e $STAGE/rootfs/system_ext/framework/nt-telephony-common.jar ] && [ ! -e $STAGE/rootfs/system/system_ext/framework/nt-telephony-common.jar ] &&
                    [ -f $STAGE/data/system/oneos_udfps ] && [ ! -L $STAGE/data/system/oneos_udfps ]; then
@@ -5852,7 +6098,7 @@ while true; do
                 fi
             fi
             # 0.5.57: Evolution X's About > Model card (owner, A36: show the Samsung device and the maintainer as OneOS -
-            # the OneOS maintainer with its picture; remove the Support button). Its config_deviceImageDrawable names a Settings
+            # FahadAliJaved with its picture; remove the Support button). Its config_deviceImageDrawable names a Settings
             # drawable (empty: it downloads the picture of ro.evolution.device, a Redmi): here ic_device_diagnostics
             # (Device diagnostics, not on a Galaxy), laid over with this phone's picture (guest_prepare, from SamDecryptor).
             # The maintainer comes from Settings' evolution_maintainer_cache: written once per codename with OneOS, no donate
@@ -5880,7 +6126,7 @@ while true; do
                           printf '%s\\n' \"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\" '<map>'
                       fi
                       echo '    <int name=\"cache_version\" value=\"3\" />'
-                      printf '    <string name=\"%s\">%s</string>\\n' maintainer_cnb_\$MCD 'OneOS' github_cnb_\$MCD oneos oem_cnb_\$MCD Samsung
+                      printf '    <string name=\"%s\">%s</string>\\n' maintainer_cnb_\$MCD 'OneOS - FahadAliJaved' github_cnb_\$MCD fahadalijaved oem_cnb_\$MCD Samsung
                       printf '    <boolean name=\"%s\" value=\"true\" />\\n' has_entry_cnb_\$MCD maintained_cnb_\$MCD
                       printf '    <long name=\"cnb_%s_last_check\" value=\"4102444800000\" />\\n' \$MCD
                       echo '</map>'
@@ -6476,7 +6722,7 @@ done
 echo "$(date +%T) stop" >> $L
 COLORMODEEOF
     chmod 700 "$STAGE/oneos_colormode.sh"
-    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; exec /system/bin/sh $STAGE/oneos_colormode.sh $STAGE $BB" </dev/null >/dev/null 2>&1 &
+    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec /system/bin/sh $STAGE/oneos_colormode.sh $STAGE $BB" </dev/null >/dev/null 2>&1 &
     echo "Screen colour mode: ColorOS's setting drives Samsung's mDNIe ($STAGE/colormode.log)"
 fi
 
@@ -6535,7 +6781,7 @@ done
 echo "$(date +%T) stop" >> $L
 AODFPEOF
     chmod 700 "$STAGE/oneos_aodfp.sh"
-    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; exec /system/bin/sh $STAGE/oneos_aodfp.sh $STAGE $BB" </dev/null >/dev/null 2>&1 &
+    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec /system/bin/sh $STAGE/oneos_aodfp.sh $STAGE $BB" </dev/null >/dev/null 2>&1 &
     echo "Fingerprint from AOD: Samsung's touch IC press on the sensor goes to SystemUI ($STAGE/aodfp.log)"
 fi
 
@@ -6555,19 +6801,53 @@ STAGE=$1
 W=/proc/sys/walt
 L=$STAGE/uxboost.log
 SEEN=' '
+SF_SEEN=' '
+SF_PID=''
+COMP_PID=''
+tick=0
 n=0
 mark() { echo "$1 1" > $W/sched_low_latency 2>/dev/null; echo "$1 1" > $W/sched_per_task_boost 2>/dev/null; }
+# Keep `set --` inside a function: top-level `set --` in Android mksh leaks old positional args.
+proc_tc() { set -- ${1##*) }; tc=${18}; }
+proc_key() { _p=$1; set -- ${2##*) }; k="$_p:${20}"; }
 echo "$(date +%T) start" > $L
 last=''
 while [ -s $STAGE/guest_mntns ] && [ ! -f $STAGE/data/oneos_rec_stop ]; do
-    cur=$(cat /dev/cpuset/top-app/cgroup.procs 2>/dev/null | tr '\n' ' ')
+    disp_check=0
+    if [ -z "$SF_PID" ] || [ ! -d "/proc/$SF_PID" ]; then
+        SF_PID=$(pidof surfaceflinger)
+        [ -n "$SF_PID" ] && disp_check=1
+    fi
+    if [ -z "$COMP_PID" ] || [ ! -d "/proc/$COMP_PID" ]; then
+        COMP_PID=$(pidof vendor.qti.hardware.display.composer-service)
+        [ -n "$COMP_PID" ] && disp_check=1
+    fi
+    if [ $disp_check -eq 1 ] || [ $((tick % 10)) -eq 0 ]; then
+        for sp in $SF_PID $COMP_PID; do
+            read -r st < "/proc/$sp/stat" 2>/dev/null || continue
+            proc_tc "$st"
+            case "$SF_SEEN" in *" $sp:$tc "*) continue ;; esac
+            SF_SEEN="$SF_SEEN$sp:$tc "
+            sm=0
+            for t in /proc/$sp/task/*; do
+                read -r tn < "$t/comm" 2>/dev/null || continue
+                case "$tn" in
+                    surfaceflinger|RenderEngine|TimerDispatch|app|"RE Completion"|composer-servic|DISPLAY_THREAD|SDM_EventThread)
+                        mark "${t##*/}"; sm=$((sm + 1)) ;;
+                esac
+            done
+            echo "$(date +%T) display pid $sp: $sm thread(s)" >> $L
+        done
+    fi
+    tick=$((tick + 1))
+    cur=''
+    while read -r _p; do cur="$cur $_p"; done < /dev/cpuset/top-app/cgroup.procs 2>/dev/null
     if [ "$cur" != "$last" ]; then
         last=$cur
         NEW=' '
         for p in $cur; do
             read -r st < /proc/$p/stat 2>/dev/null || continue
-            set -- ${st##*) }
-            k="$p:${20}"
+            proc_key "$p" "$st"
             NEW="$NEW$k "
             case "$SEEN" in *" $k "*) continue ;; esac
             # 0.5.69: the guest's own processes only. top-app also holds One UI's side, OneOS's helpers
@@ -6575,7 +6855,11 @@ while [ -s $STAGE/guest_mntns ] && [ ! -f $STAGE/data/oneos_rec_stop ]; do
             # marked 40 of them and logged no guest app.
             [ -e /proc/$p/root/data/oneos_genv.sh ] || continue
             read -r c < /proc/$p/cmdline 2>/dev/null
-            case "$c" in /*|'') continue ;; esac
+            case "$c" in
+                /*|.*|'') continue ;;
+                system_server|*.*) ;;
+                *) continue ;;
+            esac
             m=0
             for t in /proc/$p/task/*; do
                 read -r tn < $t/comm 2>/dev/null || continue
@@ -6598,7 +6882,7 @@ done
 echo "$(date +%T) stop" >> $L
 UXBOOSTEOF
     chmod 700 "$STAGE/oneos_uxboost.sh"
-    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; exec /system/bin/sh $STAGE/oneos_uxboost.sh $STAGE" </dev/null >/dev/null 2>&1 &
+    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; echo 0 > /proc/\$\$/oom_score_adj 2>/dev/null; exec /system/bin/sh $STAGE/oneos_uxboost.sh $STAGE" </dev/null >/dev/null 2>&1 &
     echo "UX boost: the drawing threads of the app in use, SystemUI and window animations low-latency in WALT ($STAGE/uxboost.log)"
 fi
 
@@ -6641,7 +6925,7 @@ done
 echo "$(date +%T) stop" >> $L
 AODZEOF
     chmod 700 "$STAGE/oneos_aodzone.sh"
-    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; exec /system/bin/sh $STAGE/oneos_aodzone.sh $STAGE $BB" </dev/null >/dev/null 2>&1 &
+    $BB sh -c "echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec /system/bin/sh $STAGE/oneos_aodzone.sh $STAGE $BB" </dev/null >/dev/null 2>&1 &
     echo "Pixel 18: 60 Hz zone on AOD only ($STAGE/aodzone.log)"
 fi
 
@@ -6696,17 +6980,33 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
     $BB sh -c "
     : oneos_heat_cap
     echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+    echo 0 > /proc/self/oom_score_adj 2>/dev/null
     F=$STAGE/heat_cap.log
     CFL=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
     OVER=/sys/devices/system/cpu/cpufreq_limit/over_limit
     BLCD=/sys/class/power_supply/battery/lcd
     BSIOP=/sys/class/power_supply/battery/siop_level
+    GDEV=/sys/class/devfreq/3d00000.qcom,kgsl-3d0
+    GMAX=''
+    [ -r \$GDEV/available_frequencies ] && GMAX=\$(awk '{print \$1}' \$GDEV/available_frequencies 2>/dev/null)
+    case \"\$GMAX\" in ''|*[!0-9]*) GMAX='' ;; esac
+    set_gpu_pct() {
+        gp=\$1
+        [ -n \"\$GMAX\" ] && [ -w \$GDEV/max_freq ] || return 0
+        if [ \"\$gp\" -ge 100 ] 2>/dev/null; then
+            echo \$GMAX > \$GDEV/max_freq 2>/dev/null
+        else
+            gf=\$(awk -v m=\"\$GMAX\" -v p=\"\$gp\" '{t=int(m*p/100); best=0; low=0; for(i=1;i<=NF;i++){f=\$i+0; if(low==0||f<low)low=f; if(f<=t&&f>best)best=f} print (best>0?best:low)}' \$GDEV/available_frequencies 2>/dev/null)
+            [ -n \"\$gf\" ] && echo \$gf > \$GDEV/max_freq 2>/dev/null
+        fi
+    }
+    # gaming_thermal_v2
     if [ $HEAT_CAP = 1 ]; then
-        echo \"# \$(date) OneOS heat cap: from 45, 47, 50 C skin every CPU policy at 80, 65, 50% of its top clock (2 C hysteresis); charging with the screen on, from 39.5, 42 C battery (or 44, 48 C direct charger) 80, 65%\" > \$F
+        echo \"# \$(date) OneOS heat cap (CPU-first, GPU-last): skin 46/49/52/55 C (2 C hyst) or battery 41.5/43.5/45.0/46.5 C (1.5 C hyst) -> L1(p7=75%,p4=85%,p0=100%,gpu=100%) L2(p7=60%,p4=72%,p0=90%,gpu=100%) L3(p7=48%,p4=60%,p0=80%,gpu=90%) L4(p7=40%,p4=50%,p0=70%,gpu=78%); charging+screen-on 42.5/44.5 C bat or 47/51 C dchg -> L1/L2\" > \$F
     else
         echo \"# \$(date) OneOS heat cap off (Cool down when hot): the guest thermal/charging bridge only\" > \$F
     fi
-    [ $GUEST_THERMAL_MAP = 1 ] && echo \"# guest thermal status from skin: NONE, LIGHT 47, MODERATE 50, SEVERE 53, the HAL status from 56 C (1 C hysteresis)\" >> \$F
+    [ $GUEST_THERMAL_MAP = 1 ] && echo \"# guest thermal status from skin: NONE, LIGHT 50, MODERATE 54, SEVERE 58, the HAL status from 61 C (1 C hysteresis)\" >> \$F
     [ $CHARGE_BRIDGE = 1 ] && echo \"# sec_battery bridge: lcd synced to backlight, siop_level 100 (<42 C), 70 (42-43.9 C), 50 (44-45.9 C), 30 (>=46 C), 1 C hysteresis\" >> \$F
     full() {
         c=''
@@ -6726,9 +7026,13 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
             echo \$hw > \$p/scaling_max_freq 2>/dev/null
             c=\"\$c \${p##*/}=\$(cat \$p/scaling_max_freq 2>/dev/null)/\$hw\"
         done
+        if [ -n \"\$GMAX\" ] && [ -w \$GDEV/max_freq ]; then
+            echo \$GMAX > \$GDEV/max_freq 2>/dev/null
+            c=\"\$c gpu=\$(cat \$GDEV/max_freq 2>/dev/null)/\$GMAX\"
+        fi
         echo \"\$(date +%T) \$1: full clock:\$c\" >> \$F
     }
-    lvl=0; chl=0; chbl=0; slvl=0; llcd=-1; first=1; sfirst=1; tl=-1; lp=''; htick=0; prev_on=-1; p0_saved=''
+    lvl=0; btl=0; chl=0; chbl=0; slvl=0; llcd=-1; first=1; sfirst=1; tl=-1; lp=''; htick=0; prev_on=-1; p0_saved=''
     while true; do
         if [ -f $STAGE/data/oneos_rec_stop ] || [ ! -s $STAGE/guest_mntns ]; then
             [ \$lvl = 0 ] || full stopped
@@ -6791,7 +7095,7 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
         fi
         htick=\$((htick + 1))
         sample_therm=0
-        if [ \$first = 1 ] || [ \"\$on\" != \"\$prev_on\" ] || [ \$lvl -gt 0 ] || [ \$tl -gt 0 ] || [ \$chl -gt 0 ] || [ \$chbl -gt 0 ]; then
+        if [ \$first = 1 ] || [ \"\$on\" != \"\$prev_on\" ] || [ \$lvl -gt 0 ] || [ \$btl -gt 0 ] || [ \$tl -gt 0 ] || [ \$chl -gt 0 ] || [ \$chbl -gt 0 ]; then
             sample_therm=1
         elif [ \$on = 0 ]; then
             if [ \$bt -ge 390 ] 2>/dev/null || [ \$((htick % 6)) = 0 ]; then sample_therm=1; fi
@@ -6807,7 +7111,7 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
         if [ -n \"\$sk\" ] && [ $GUEST_THERMAL_MAP = 1 ]; then
             [ \"\$P\" = \"\$lp\" ] || tl=-1
             lp=\$P
-            nt=\$(awk -v s=\"\$sk\" -v l=\$tl 'BEGIN { t[1] = 47; t[2] = 50; t[3] = 53; t[4] = 56; if (l < 0) l = 0; while (l < 4 && s >= t[l + 1]) l++; while (l > 0 && s < t[l] - 1) l--; print l }')
+            nt=\$(awk -v s=\"\$sk\" -v l=\$tl 'BEGIN { t[1] = 50; t[2] = 54; t[3] = 58; t[4] = 61; if (l < 0) l = 0; while (l < 4 && s >= t[l + 1]) l++; while (l > 0 && s < t[l] - 1) l--; print l }')
             if [ \"\$nt\" != \"\$tl\" ]; then
                 if [ \"\$nt\" = 4 ]; then a=reset; w=\"the HAL status again\"; else a=\"override-status \$nt\"; w=\$nt; fi
                 r=\$(timeout 10 $BB nsenter -t \$P -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd thermalservice \$a 2>&1 | head -n 2 | tr '\\n' ' ')
@@ -6816,12 +7120,10 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
             fi
         fi
         if [ -n \"\$sk\" ] && [ $HEAT_CAP = 1 ]; then
-            new=\$(awk -v s=\"\$sk\" -v l=\$lvl 'BEGIN { t[1] = 45; t[2] = 47; t[3] = 50; while (l < 3 && s >= t[l + 1]) l++; while (l > 0 && s < t[l] - 2) l--; print l }')
-            # 0.5.31 + all-charger extension + 0.5.57/0.5.59 warm/dex2oat gate: charging with the screen on.
-            # One UI's SSRM holds peak boost clocks back while charging so CPU draw never exceeds PDIC/AFC/PPS
-            # input current; apply both direct-charger temperature (44/48 C, 2 C hysteresis) and battery
-            # temperature (39.5/42 C, 1.5 C hysteresis) across all non-USB fast chargers (including PDIC
-            # direct=0), only once warm (skin >= 40 C or already charging-capped) and paused during dex2oat64.
+            new=\$(awk -v s=\"\$sk\" -v l=\$lvl 'BEGIN { t[1] = 46; t[2] = 49; t[3] = 52; t[4] = 55; while (l < 4 && s >= t[l + 1]) l++; while (l > 0 && s < t[l] - 2) l--; print l }')
+            btl_new=0
+            [ \"\$bt\" -gt 0 ] 2>/dev/null && btl_new=\$(awk -v b=\"\$bt\" -v l=\$btl 'BEGIN { t[1] = 415; t[2] = 435; t[3] = 450; t[4] = 465; while (l < 4 && b >= t[l + 1]) l++; while (l > 0 && b < t[l] - 15) l--; print l }')
+            btl=\$btl_new
             ch=0; chb=0; dt=0
             if [ \"\$(cat /sys/class/power_supply/battery/status 2>/dev/null)\" = Charging ] &&
                 [ \"\$(cat /sys/class/power_supply/usb/type 2>/dev/null)\" != USB ]; then
@@ -6829,14 +7131,15 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
                     dt=\$(cat /sys/class/power_supply/battery/dchg_temp 2>/dev/null)
                     case \"\$dt\" in ''|*[!0-9]*) dt=0 ;; esac
                 fi
-                warm=\$(awk -v s=\"\$sk\" -v l=\$chl -v lb=\$chbl 'BEGIN { print (s + 0 >= 40 || l > 0 || lb > 0) ? 1 : 0 }')
+                warm=\$(awk -v s=\"\$sk\" -v l=\$chl -v lb=\$chbl 'BEGIN { print (s + 0 >= 43 || l > 0 || lb > 0) ? 1 : 0 }')
                 pidof dex2oat64 >/dev/null 2>&1 && warm=0
                 if [ \$on = 1 ] && [ \$warm = 1 ]; then
-                    [ \$dt -gt 0 ] && ch=\$(awk -v d=\$dt -v l=\$chl 'BEGIN { t[1] = 440; t[2] = 480; while (l < 2 && d >= t[l + 1]) l++; while (l > 0 && d < t[l] - 20) l--; print l }')
-                    [ \"\$bt\" -gt 0 ] 2>/dev/null && chb=\$(awk -v b=\"\$bt\" -v l=\$chbl 'BEGIN { t[1] = 395; t[2] = 420; while (l < 2 && b >= t[l + 1]) l++; while (l > 0 && b < t[l] - 15) l--; print l }')
+                    [ \$dt -gt 0 ] && ch=\$(awk -v d=\$dt -v l=\$chl 'BEGIN { t[1] = 470; t[2] = 510; while (l < 2 && d >= t[l + 1]) l++; while (l > 0 && d < t[l] - 20) l--; print l }')
+                    [ \"\$bt\" -gt 0 ] 2>/dev/null && chb=\$(awk -v b=\"\$bt\" -v l=\$chbl 'BEGIN { t[1] = 425; t[2] = 445; while (l < 2 && b >= t[l + 1]) l++; while (l > 0 && b < t[l] - 15) l--; print l }')
                 fi
             fi
             chl=\$ch; chbl=\$chb
+            [ \$btl -gt \$new ] && new=\$btl && sk=\"\$sk (battery \$((bt / 10)).\$((bt % 10)) C)\"
             [ \$ch -gt \$new ] && new=\$ch && sk=\"\$sk (charging, direct charger \$((dt / 10)) C)\"
             [ \$chb -gt \$new ] && new=\$chb && sk=\"\$sk (charging, battery \$((bt / 10)).\$((bt % 10)) C)\"
             if [ \"\$new\" = 0 ] && [ \$first = 1 ]; then
@@ -6844,6 +7147,9 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
                 for p in /sys/devices/system/cpu/cpufreq/policy*; do
                     [ \"\$(cat \$p/scaling_max_freq 2>/dev/null)\" = \"\$(cat \$p/cpuinfo_max_freq 2>/dev/null)\" ] || capped=1
                 done
+                if [ -n \"\$GMAX\" ] && [ -r \$GDEV/max_freq ] && [ \"\$(cat \$GDEV/max_freq 2>/dev/null)\" != \"\$GMAX\" ]; then
+                    capped=1
+                fi
                 if [ \"$HOST_LOW_POWER\" = 0 ]; then
                     if [ -w \$CFL ]; then
                         cfl_v=\$(cat \$CFL 2>/dev/null)
@@ -6870,15 +7176,28 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
                 fi
                 [ -n \"\$drift\" ] && full \"skin \$sk C, re-applied cpufreq_limit cap lifted\"
             elif [ \"\$new\" != 0 ] && [ \"\$new\" != \$lvl ]; then
-                case \$new in 1) pct=80 ;; 2) pct=65 ;; *) pct=50 ;; esac
+                case \$new in
+                    1) p7=75; p4=85; p0=100; gpct=100 ;;
+                    2) p7=60; p4=72; p0=90;  gpct=100 ;;
+                    3) p7=48; p4=60; p0=80;  gpct=90  ;;
+                    *) p7=40; p4=50; p0=70;  gpct=78  ;;
+                esac
                 c=''
                 for p in /sys/devices/system/cpu/cpufreq/policy*; do
                     hw=\$(cat \$p/cpuinfo_max_freq 2>/dev/null)
                     case \"\$hw\" in ''|*[!0-9]*) continue ;; esac
+                    pn=\${p##*/}
+                    case \"\$pn\" in
+                        policy7) pct=\$p7 ;;
+                        policy0) pct=\$p0 ;;
+                        *) pct=\$p4 ;;
+                    esac
                     echo \$((hw / 100 * pct)) > \$p/scaling_max_freq 2>/dev/null
-                    c=\"\$c \${p##*/}=\$(cat \$p/scaling_max_freq 2>/dev/null)/\$hw\"
+                    c=\"\$c \$pn=\$(cat \$p/scaling_max_freq 2>/dev/null)/\$hw\"
                 done
-                echo \"\$(date +%T) skin \$sk C, level \$lvl to \$new: \$pct%:\$c\" >> \$F
+                set_gpu_pct \"\$gpct\"
+                [ -n \"\$GMAX\" ] && [ -r \$GDEV/max_freq ] && c=\"\$c gpu=\$(cat \$GDEV/max_freq 2>/dev/null)/\$GMAX\"
+                echo \"\$(date +%T) skin \$sk C, level \$lvl to \$new (p7=\${p7}%,p4=\${p4}%,p0=\${p0}%,gpu=\${gpct}%):\$c\" >> \$F
             fi
             lvl=\$new
         fi
@@ -6886,12 +7205,13 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; th
         sleep 10
     done
 " </dev/null >/dev/null 2>&1 &
-    [ $HEAT_CAP = 1 ] && echo "Heat cap: on (from 45 C skin; every 10 s to $STAGE/heat_cap.log)"
+    [ $HEAT_CAP = 1 ] && echo "Heat cap: on (CPU-first from 46 C skin / 41.5 C bat, GPU from 52 C skin / 45 C bat; every 10 s to $STAGE/heat_cap.log)"
     [ $HEAT_CAP = 1 ] || echo "Heat cap: off (ONEOS_HEAT_CAP=0, Cool down when hot off in Advanced)"
-    [ $GUEST_THERMAL_MAP = 1 ] && echo "Guest thermal status: from the skin temperature, the HAL status from 56 C ($STAGE/heat_cap.log)"
+    [ $GUEST_THERMAL_MAP = 1 ] && echo "Guest thermal status: from the skin temperature (50/54/58 C), the HAL status from 61 C ($STAGE/heat_cap.log)"
 else
     echo "Heat cap: off (ONEOS_HEAT_CAP=0, Cool down when hot off in Advanced); guest thermal status: the HAL's"
 fi
+[ -x "$STAGE/oneos_thermal_tune.sh" ] && /system/bin/sh "$STAGE/oneos_thermal_tune.sh" apply "$STAGE"
 
 # Panel keeper (0.4.55). The guests OneOS pins at their top refresh rate (no
 # oplus-services.jar: Pixel, HyperOS, Nothing OS) could run a whole session with
@@ -6914,6 +7234,7 @@ if [ -w /sys/class/lcd/panel/local_hbm ]; then
     $BB sh -c "
     : oneos_lhbm_keeper
     echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+    echo 0 > /proc/self/oom_score_adj 2>/dev/null
     F=$STAGE/lhbm_keeper.log; H=/sys/class/lcd/panel/local_hbm
     echo \"# \$(date) OneOS local HBM keeper: every 2 s; a lit spot (2) off after 12 s, an armed one (1) off after 4 s with no fingerprint overlay up\" > \$F
     n=0; a=0; offs=0
@@ -6958,6 +7279,7 @@ if [ "$GUEST_OPLUS" != 1 ] && [ "${ONEOS_GUEST_SF_PIN:-1}" != 0 ] && [ -r /sys/c
     $BB sh -c "
     : oneos_panel_keeper
     echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+    echo 0 > /proc/self/oom_score_adj 2>/dev/null
     F=$STAGE/panel_keeper.log
     echo \"# \$(date) OneOS panel keeper: every 15 s; under 48 Hz, or 20+ Hz under the guest's active mode, twice with the screen on: oneos_sf_kick.sh\" > \$F
     low=0; mis=0; kicks=0
@@ -7140,6 +7462,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                     continue
                 fi
                 echo \"\$(date) soft reboot failed, returning to One UI\"
+                mkdir $STAGE/return_in_progress 2>/dev/null || exit 0
                 exec /system/bin/sh $STAGE/return_to_oneui.sh
             fi
             if [ -n \"\$req\" ]; then
@@ -7158,7 +7481,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                         case \"\$(cat $STAGE/data/oneos_dt2w_aod 2>/dev/null)\" in 1|2) lit=0 ;; esac
                         SFP=\$(pidof surfaceflinger | awk '{print \$1}')
                         { echo \"\$(date) guest request '\$req', screen lit=\$lit\"
-                          [ -n \"\$SFP\" ] && timeout 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/logcat -d -b all -t 3000 2>/dev/null
+                          [ -n \"\$SFP\" ] && timeout -k 2 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/logcat -d -b all -t 3000 2>/dev/null
                         } > $STAGE/powerctl_request.log 2>&1
                         if [ \$lit = 0 ] && [ \"\${ONEOS_GUEST_SHUTDOWN_ASLEEP:-stay}\" != off ]; then
                             req=\"asleep:\$req\"; setprop oneos.guest.powerctl \"\$req\"
@@ -7176,8 +7499,8 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                 WHO='ShutdownThread|ShutdownActivity|GlobalActions|RescueParty|PowerManagerService.*([Rr]eboot|[Ss]hutdown|goToSleep)|[Ss]hut ?down|[Pp]ower ?[Oo]ff|[Oo]verheat|[Hh]igh ?[Tt]emp|[Ll]ow ?[Bb]att'
                 SFP=\$(pidof surfaceflinger | awk '{print \$1}')
                 a=''
-                [ -n \"\$SFP\" ] && a=\$(timeout 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/logcat -d -b system,main -t 6000 2>/dev/null | grep -E \" OneOS|\$WHO\" | tail -n 20)
-                [ -n \"\$a\" ] || a=\$(timeout 5 logcat -d -b system -t 3000 2>/dev/null | grep -E \" OneOS|\$WHO\" | tail -n 15)
+                [ -n \"\$SFP\" ] && a=\$(timeout -k 2 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/logcat -d -b system,main -t 6000 2>/dev/null | grep -E \" OneOS|\$WHO\" | tail -n 20)
+                [ -n \"\$a\" ] || a=\$(timeout -k 2 5 logcat -d -b system -t 3000 2>/dev/null | grep -E \" OneOS|\$WHO\" | tail -n 15)
                 echo \"\${a:-who asked: no line in the guest's or One UI's log}\"
                 # The guest's thermal and battery services can ask for a shutdown
                 # without a line in the log: what they hold now, 5 s each at most.
@@ -7186,12 +7509,13 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                     app:*|keys:*|ksud:*) ;;
                     *)
                         if [ -n \"\$SFP\" ]; then
-                            a=\$(timeout 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys thermalservice 2>/dev/null | grep -o -E 'Thermal Status: [0-9]+|Temperature[{][^}]*mStatus=[1-6][}]' | head -n 12 | tr '\n' ' ')
+                            a=\$(timeout -k 2 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys thermalservice 2>/dev/null | grep -o -E 'Thermal Status: [0-9]+|Temperature[{][^}]*mStatus=[1-6][}]' | head -n 12 | tr '\n' ' ')
                             echo \"guest thermal service: \${a:-no answer}\"
-                            a=\$(timeout 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys battery 2>/dev/null | sed -n -E 's/^ *([A-Za-z]+ powered: true|(status|health|level|voltage|temperature): [-0-9]+)\$/\1/p' | head -n 12 | tr '\n' ' ')
+                            a=\$(timeout -k 2 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys battery 2>/dev/null | sed -n -E 's/^ *([A-Za-z]+ powered: true|(status|health|level|voltage|temperature): [-0-9]+)\$/\1/p' | head -n 12 | tr '\n' ' ')
                             echo \"guest battery service: \${a:-no answer}\"
                         fi ;;
                 esac
+                mkdir $STAGE/return_in_progress 2>/dev/null || exit 0
                 exec /system/bin/sh $STAGE/return_to_oneui.sh
             fi
             # Reaching the home screen only lifts the black-screen and time
@@ -7486,10 +7810,11 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                     echo \"\$(date) guest zygote/system_server gone for \${dead}s after \${t}s, returning to One UI\"
                     # 0.5.59: the guest's last log lines for the report even with Full session logs off (S23 FE
                     # 1880ac66: the system died 110 s in and the report had nothing to show why).
-                    timeout 15 logcat -b main,system,crash -d -t 6000 > $STAGE/guest_death_logcat.log 2>/dev/null
+                    timeout -k 2 15 logcat -b main,system,crash -d -t 6000 > $STAGE/guest_death_logcat.log 2>/dev/null
                     # 0.5.65 (S24 ColorOS R2507, \"SELinux denied for service\"): the kernel's servicemanager and SELinux
                     # lines at the death; the return's copy came minutes later and no longer named the service.
                     { echo '== kernel at the death (servicemanager, SELinux)'; dmesg 2>/dev/null | grep -i -E 'servicemanager|service_manager|selinux' | tail -n 80; } >> $STAGE/guest_death_logcat.log 2>/dev/null
+                    mkdir $STAGE/return_in_progress 2>/dev/null || exit 0
                     exec /system/bin/sh $STAGE/return_to_oneui.sh
                 fi
             fi
@@ -7505,6 +7830,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                 sfgone=\$((sfgone + 10))
                 if [ \$sfgone -ge 30 ]; then
                     echo \"\$(date) black screen after \${t}s (the guest's surfaceflinger gone for \${sfgone}s, nothing restarts it), returning to One UI\"
+                    mkdir $STAGE/return_in_progress 2>/dev/null || exit 0
                     exec /system/bin/sh $STAGE/return_to_oneui.sh
                 fi
             fi
@@ -7513,7 +7839,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
             # pegging logd at 100% CPU on busy ColorOS sessions.
             if [ \$home = 0 ] || [ \$((total % 60)) -eq 0 ]; then
                 sf_now=\$(date +%s)
-                failed=\$(timeout 10 logcat -d -b main -s SurfaceFlinger:E -T \"\${sf_since}.000\" 2>/dev/null | grep -c 'presentOrValidate failed\|executeCommands failed')
+                failed=\$(timeout -k 2 10 logcat -d -b main -s SurfaceFlinger:E -T \"\${sf_since}.000\" 2>/dev/null | grep -c 'presentOrValidate failed\|executeCommands failed')
                 sf_since=\$sf_now
                 new_failed=\${failed:-0}; prev_failed=0
             else
@@ -7530,7 +7856,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                 GP=\$(pidof system_server | awk '{print \$1}'); [ -n \"\$GP\" ] || GP=\$(pidof surfaceflinger | awk '{print \$1}')
                 if [ -n \"\$GP\" ]; then
                     : > $STAGE/data/oneos_hwc_forced
-                    echo \"\$(date) composer rejected \$new_failed frames with HW overlays on: GPU composition forced: \$(timeout 10 $BB nsenter -t \$GP -m /system/bin/sh /data/oneos_genv.sh /system/bin/service call SurfaceFlinger 1008 i32 1 2>&1 | tr '\n' ' ')\"
+                    echo \"\$(date) composer rejected \$new_failed frames with HW overlays on: GPU composition forced: \$(timeout -k 2 10 $BB nsenter -t \$GP -m /system/bin/sh /data/oneos_genv.sh /system/bin/service call SurfaceFlinger 1008 i32 1 2>&1 | tr '\n' ' ')\"
                     new_failed=0
                 fi
             fi
@@ -7556,19 +7882,58 @@ if [ "$RETURN_MAX" -gt 0 ]; then
             if pidof com.android.systemui >/dev/null; then sui=\$((sui + 10)); else sui=0; fi
             if [ \$t -ge $RETURN_BLACK ] && { ! pidof surfaceflinger >/dev/null || [ \$new_failed -gt 100 ] || { [ \$home = 0 ] && [ -z \"\$ba\" ] && { [ \$sui = 0 ] || [ \$sui -ge 60 ]; } && { [ \$wm = 0 ] || [ \$wmseen -ge 120 ]; }; }; }; then
                 echo \"\$(date) black screen after \${t}s (surfaceflinger: \$(pidof surfaceflinger), bootanimation: \$(pidof bootanimation), new failed frames: \$new_failed), returning to One UI\"
+                mkdir $STAGE/return_in_progress 2>/dev/null || exit 0
                 exec /system/bin/sh $STAGE/return_to_oneui.sh
             fi
             if [ $SESSION_MAX -gt 0 ] && [ \$total -ge $SESSION_MAX ]; then
                 echo \"\$(date) session limit ${SESSION_MAX}s reached (home: \$home), returning to One UI\"
+                mkdir $STAGE/return_in_progress 2>/dev/null || exit 0
                 exec /system/bin/sh $STAGE/return_to_oneui.sh
             fi
             [ \$home = 1 ] && [ \$t -ge $((RETURN_MAX - 10)) ] && t=$((RETURN_MAX - 20))
         done
         echo \"\$(date) guest still not booted after ${RETURN_MAX}s, returning to One UI\"
+        mkdir $STAGE/return_in_progress 2>/dev/null || exit 0
         exec /system/bin/sh $STAGE/return_to_oneui.sh
     " </dev/null >>"$STAGE/auto_return.log" 2>&1 &
     echo "Auto-return to One UI armed: ${RETURN_BLACK}s on a black screen, ${RETURN_MAX}s at most"
     echo "Back to One UI in the guest's OneOS app: watching $GUEST_RETURN_REQ"
+    RTOK="$$.$(date +%s)"
+    echo "$RTOK" > "$STAGE/return_watcher.tok"
+    $BB setsid $BB sh -c '
+        STAGE="$1"; REQ="$2"; RTOK="$3"
+        echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+        echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
+        while :; do
+            sleep 1
+            [ "$(cat "$STAGE/return_watcher.tok" 2>/dev/null)" = "$RTOK" ] || exit 0
+            [ ! -d "$STAGE/return_in_progress" ] && [ ! -f "$STAGE/data/oneos_rec_stop" ] || exit 0
+            if [ -f "$REQ" ] && [ ! -L "$REQ" ]; then
+                sleep 3
+                [ "$(cat "$STAGE/return_watcher.tok" 2>/dev/null)" = "$RTOK" ] || exit 0
+                if [ ! -d "$STAGE/return_in_progress" ] && [ -f "$REQ" ] && [ ! -L "$REQ" ]; then
+                    case "$(head -c 16 "$REQ" 2>/dev/null)" in tile*) r=tile ;; *) r=app ;; esac
+                    rm -f "$REQ"
+                    setprop oneos.guest.powerctl "app:$r"
+                    echo "$(date) Back to One UI (failsafe watcher: $r)"
+                    mkdir "$STAGE/return_in_progress" 2>/dev/null || exit 0
+                    exec /system/bin/sh "$STAGE/return_to_oneui.sh"
+                fi
+            else
+                req=$(getprop oneos.guest.powerctl 2>/dev/null)
+                if [ -n "$req" ] && [ "$req" != "ksud:soft-reboot" ]; then
+                    sleep 4
+                    [ "$(cat "$STAGE/return_watcher.tok" 2>/dev/null)" = "$RTOK" ] || exit 0
+                    req2=$(getprop oneos.guest.powerctl 2>/dev/null)
+                    if [ ! -d "$STAGE/return_in_progress" ] && [ -n "$req2" ] && [ "$req2" != "ksud:soft-reboot" ]; then
+                        echo "$(date) failsafe watcher taking over return for '\''$req2'\''"
+                        mkdir "$STAGE/return_in_progress" 2>/dev/null || exit 0
+                        exec /system/bin/sh "$STAGE/return_to_oneui.sh"
+                    fi
+                fi
+            fi
+        done
+    ' sh "$STAGE" "$GUEST_RETURN_REQ" "$RTOK" </dev/null >>"$STAGE/auto_return.log" 2>&1 &
     # A way back to One UI from the hardware keys (run 32: only Restart in
     # ColorOS's power menu ended a session): hold Volume Up and Volume Down
     # together for 3 s. Host side, so it works whatever ColorOS is doing; it

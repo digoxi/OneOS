@@ -2062,6 +2062,7 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
                 $BB chcon -R u:object_r:system_file:s0 "$OV/up/etc" 2>/dev/null
             echo "Features from my_product:$MPF"
         fi
+        VNDK_SAVED="$VNDK_NEED"
         vndk_fragment "$OV/up" || echo "VINTF: could not write the vendor-ndk fragment on the overlay"
         if [ $SAMCAM = 1 ] && ! samcam_mountpoints "$OV/up" sysext; then
             SAMCAM=0; echo "Samsung Camera in the guest: off (no room for its mount points on the overlay's tmpfs)"
@@ -2135,8 +2136,8 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
                         echo "Samsung IMS in the guest: off (bind-mount onto the read-only $GUEST_SYSTEM_EXT failed)"
                     fi
                 fi
-            elif [ $SEC_IMS = 1 ] && [ $NT_A16 = 1 ]; then
-                # Nothing OS 5 on One UI 8 (pull request #416): bound copies without overlayfs below instead.
+            elif [ $SEC_IMS = 1 ] && { [ $NT_A16 = 1 ] || [ "$A17_ON_A16" = 1 ]; }; then
+                # Nothing OS 5 / A17_ON_A16 on One UI 8: bound copies without overlayfs below instead.
                 echo "Samsung IMS in the guest: overlay on $GUEST_SYSTEM_EXT refused (bound copies without overlayfs next)"
             elif [ $SEC_IMS = 1 ] && [ -d "$GUEST_SYSTEM_EXT/apex" ]; then
                 # 0.5.66 (S23 FE ColorOS 17 R2619, Australia: LTE only, no 3G): both overlay forms refused and
@@ -2228,7 +2229,8 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
                         echo "!!! HIDL: could not add hwservicemanager to a bound copy of system_ext/bin"
                     fi
                 fi
-                if [ $NT_A16 = 1 ] && [ $SEC_IMS = 1 ] && [ $SECIMS_BOUND = 0 ]; then
+                # A17_ON_A16 secims_farm_bind
+                if { [ $NT_A16 = 1 ] || [ "$A17_ON_A16" = 1 ]; } && [ $SEC_IMS = 1 ] && [ $SECIMS_BOUND = 0 ]; then
                     sec_ims_farm_bind
                 fi
                 # 0.5.51: Samsung Camera's system_ext entries (priv-app/SamsungCamera, its jars and permission
@@ -2262,6 +2264,13 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
             if mount | grep -q " $GUEST_SYSTEM_EXT type overlay" && samcam_bind sysext "$GUEST_SYSTEM_EXT"; then SAMCAM_BOUND=1; else
                 SAMCAM=0; echo "Samsung Camera in the guest: off (bind-mount onto $GUEST_SYSTEM_EXT failed)"
             fi
+        fi
+        if ! mount | grep -q " $GUEST_SYSTEM_EXT type overlay" && [ -z "$VNDK_NEED" ] && [ -n "${VNDK_SAVED:-}" ]; then
+            VNDK_NEED="$VNDK_SAVED"
+        fi
+        if [ $HWSM = 1 ] && [ ! -f "$GUEST_SYSTEM_EXT/bin/hwservicemanager" ] && [ -f "$OV/up/bin/hwservicemanager" ] && [ -d "$GUEST_SYSTEM_EXT/bin" ]; then
+            farm_dir "$GUEST_SYSTEM_EXT/bin" "$STAGE/sysext_bin_farm" hwservicemanager &&
+                $BB mount --bind "$OV/up/bin/hwservicemanager" "$GUEST_SYSTEM_EXT/bin/hwservicemanager"
         fi
         if [ $HWSM = 1 ]; then
             if [ -f "$GUEST_SYSTEM_EXT/bin/hwservicemanager" ]; then
@@ -2414,7 +2423,7 @@ ddc_auto() {
     np++; fv[np] = v + 0; nv[np] = n + 0
 }
 /<\/displayConfiguration>/ && np > 1 && !done {
-    split("0:4 1:8 5:20 10:35 20:55 40:85 70:115 100:145 200:210 300:260 500:330 1000:450 2000:550 4000:750 7000:1000 10000:1300 20000:9999", c, " ")
+    split("0:4 1:8 5:20 10:35 20:55 40:85 70:115 100:145 200:210 300:260 500:330 1000:450 2000:550 4000:750 7000:920 10000:1080 20000:9999", c, " ")
     print "    <autoBrightness enabled=\"true\">"
     print "        <luxToBrightnessMapping>"
     print "            <mode>default</mode>"
@@ -2488,7 +2497,7 @@ elif [ ! -d "$PETC" ] || [ -L "$PETC" ]; then
 # overlay on LineageOS's /system leaves its own overlay mount on system/product/etc, and this check took
 # it for ours: no One UI curve, LineageOS's default one (100 % at 255 lux, the panel's peak) on every
 # Galaxy (A36, 2026-11-15: full bright and full low by turns, heat). Over another mount ours stacks on top.
-elif grep -q " $PETC overlay .*lowerdir=$STAGE/product_etc_ov/up:" /proc/mounts; then
+elif grep -qE " $PETC (overlay .*lowerdir=$STAGE/product_etc_ov/up:|tmpfs )" /proc/mounts && [ -d "$PETC/displayconfig" ]; then
     echo "Display config: overlay on product/etc already there (an earlier prepare), left as it is"
 elif [ -e "$PETC/displayconfig/display_port_147.xml" ] || [ -e "$PETC/displayconfig/display_port_148.xml" ]; then
     echo "Display config: the image has its own display_port_147/148, left as it is"
@@ -2534,6 +2543,11 @@ else
         DDC_PORTS=$(sed -n 's/^Display [0-9]* (HWC display [0-9]*): port=\([0-9]*\) .*/\1/p' "$STAGE/display_modes_host.log" 2>/dev/null | sort -u | tr '\n' ' ')
         DDC_PROX=0
     fi
+    case "${ONEOS_GUEST_PROX_SENSOR:-}" in
+        1) DDC_PROX=1 ;;
+        0) DDC_PROX=0 ;;
+        *) case "$(getprop ro.product.model)" in SM-S908*) DDC_PROX=1 ;; esac ;;
+    esac
     [ -n "$DDC_PORTS" ] || echo "Display config: no panel ports from One UI's SurfaceFlinger (display_modes_host.log), none written"
     DDC_MAX=""
     for port in $DDC_PORTS; do
@@ -2563,7 +2577,7 @@ else
         [ ! -e "$ROOTFS/system/framework/miui-services.jar" ] && [ ! -e "$ROOTFS/system/framework/vivo-services.jar" ]; then
         for f in "$DOV/up/displayconfig/"display_port_*.xml; do
             [ -f "$f" ] || continue
-            if ddc_auto "$f" > "$f.auto" && grep -q '<first>20000</first>' "$f.auto" && grep -q '</displayConfiguration>' "$f.auto"; then
+            if ddc_auto "$f" > "$f.auto" && grep -q '<luxToBrightnessMapping>' "$f.auto" && grep -q '<first>0</first>' "$f.auto" && grep -q '</displayConfiguration>' "$f.auto"; then
                 mv -f "$f.auto" "$f" && DDC_AUTO=1
             else
                 rm -f "$f.auto"
@@ -2574,6 +2588,12 @@ else
     $BB chcon -R u:object_r:system_file:s0 "$DOV/up" 2>/dev/null || true
     if $BB mount -t overlay overlay -o "ro,lowerdir=$DOV/up:$PETC" "$PETC"; then
         echo "Display config: product/etc/displayconfig/display_port_ for ports ${DDC_PORTS:-none} (One UI's nits curve$([ "$DDC_LIGHTS" = 1 ] && echo " on the lights HAL's scale"), brightnessMaximum${DDC_MAX:- none}$([ $DDC_PROX = 1 ] && echo ", Samsung's IR proximity")$([ $DDC_AUTO = 1 ] && echo ", One UI-like auto brightness"))"
+    elif [ ! -e "$PETC/displayconfig" ] && farm_dir "$PETC" "$STAGE/product_etc_ddc_farm" displayconfig/ &&
+         $BB mount --bind "$DOV/up/displayconfig" "$PETC/displayconfig"; then
+        $BB mount --make-rslave "$PETC/displayconfig" 2>/dev/null || true
+        echo "Display config: product/etc/displayconfig/display_port_ for ports ${DDC_PORTS:-none} via farm_dir (One UI's nits curve$([ "$DDC_LIGHTS" = 1 ] && echo " on the lights HAL's scale"), brightnessMaximum${DDC_MAX:- none}$([ $DDC_PROX = 1 ] && echo ", Samsung's IR proximity")$([ $DDC_AUTO = 1 ] && echo ", One UI-like auto brightness"))"
+    elif merge_up "$DOV/up" "$PETC" "$STAGE/product_etc_ddc_merge" >/dev/null; then
+        echo "Display config: product/etc/displayconfig/display_port_ for ports ${DDC_PORTS:-none} via merge_up (One UI's nits curve$([ "$DDC_LIGHTS" = 1 ] && echo " on the lights HAL's scale"), brightnessMaximum${DDC_MAX:- none}$([ $DDC_PROX = 1 ] && echo ", Samsung's IR proximity")$([ $DDC_AUTO = 1 ] && echo ", One UI-like auto brightness"))"
     else
         echo "Display config: read-only overlay on product/etc refused, left out"
     fi
@@ -2694,6 +2714,41 @@ if [ "$ONEUI95_TAB_S9_FE" = 1 ] && [ "${ONEOS_GUEST_TAB_S9_FE_BRIGHTNESS:-1}" = 
             echo "One UI 9.5: mounted Tab S9 FE LCD brightness RRO in product/overlay (OneOSTabS9FeBrightness.apk)"
         else
             echo "!!! One UI 9.5: Tab S9 FE LCD brightness RRO could not be mounted"
+        fi
+    fi
+fi
+# SoftAP 5 GHz / 6 GHz RRO and WPA3-SAE H2E RRO for com.android.wifi.resources (WifiCustomization policy requires product/system/vendor/odm, not oem).
+if [ "${ONEOS_GUEST_SOFTAP_OVERLAY:-1}" = 1 ]; then
+    product_overlay="$GUEST_PRODUCT/overlay"
+    softap_rro="$STAGE/OneOSSoftapWifiOverlay.apk"
+    saeh2e_rro="$STAGE/OneOSWifiSaeH2eOverlay.apk"
+    softap_overlay="$STAGE/softap-product-overlay"
+    if [ -s "$softap_rro" ] && [ ! -L "$softap_rro" ] && [ -d "$product_overlay" ] && [ ! -L "$product_overlay" ]; then
+        $BB umount -l "$softap_overlay" 2>/dev/null || true
+        if mkdir -p "$softap_overlay" &&
+           $BB mount -t tmpfs -o size=64k,mode=755 tmpfs "$softap_overlay" &&
+           $BB mount --make-private "$softap_overlay" &&
+           cp "$softap_rro" "$softap_overlay/OneOSSoftapWifiOverlay.apk" &&
+           { [ ! -s "$saeh2e_rro" ] || [ -L "$saeh2e_rro" ] || { cp "$saeh2e_rro" "$softap_overlay/OneOSWifiSaeH2eOverlay.apk" && chmod 644 "$softap_overlay/OneOSWifiSaeH2eOverlay.apk"; }; } &&
+           chmod 755 "$softap_overlay" && chmod 644 "$softap_overlay/OneOSSoftapWifiOverlay.apk" &&
+           $BB chcon -R u:object_r:system_file:s0 "$softap_overlay"; then
+            $BB mount -o remount,ro "$softap_overlay" 2>/dev/null || true
+            if $BB mount -t overlay overlay -o "ro,lowerdir=$softap_overlay:$product_overlay" "$product_overlay" 2>/dev/null; then
+                echo "Wi-Fi SoftAP: mounted 5GHz/6GHz RRO in product/overlay via overlayfs (OneOSSoftapWifiOverlay.apk)"
+                [ -f "$softap_overlay/OneOSWifiSaeH2eOverlay.apk" ] && echo "Wi-Fi SAE H2E: mounted RRO in product/overlay via overlayfs (OneOSWifiSaeH2eOverlay.apk)"
+            elif farm_dir "$product_overlay" "$STAGE/softap_overlay_farm" OneOSSoftapWifiOverlay.apk $([ -f "$softap_overlay/OneOSWifiSaeH2eOverlay.apk" ] && echo OneOSWifiSaeH2eOverlay.apk) &&
+                 $BB mount --bind "$softap_overlay/OneOSSoftapWifiOverlay.apk" "$product_overlay/OneOSSoftapWifiOverlay.apk"; then
+                $BB mount --make-rslave "$product_overlay/OneOSSoftapWifiOverlay.apk" 2>/dev/null || true
+                echo "Wi-Fi SoftAP: mounted 5GHz/6GHz RRO in product/overlay via farm_dir (OneOSSoftapWifiOverlay.apk)"
+                if [ -f "$softap_overlay/OneOSWifiSaeH2eOverlay.apk" ] && $BB mount --bind "$softap_overlay/OneOSWifiSaeH2eOverlay.apk" "$product_overlay/OneOSWifiSaeH2eOverlay.apk"; then
+                    $BB mount --make-rslave "$product_overlay/OneOSWifiSaeH2eOverlay.apk" 2>/dev/null || true
+                    echo "Wi-Fi SAE H2E: mounted RRO in product/overlay via farm_dir (OneOSWifiSaeH2eOverlay.apk)"
+                fi
+            else
+                echo "!!! Wi-Fi SoftAP: OneOSSoftapWifiOverlay.apk could not be mounted"
+            fi
+        else
+            echo "!!! Wi-Fi SoftAP: could not stage OneOSSoftapWifiOverlay.apk"
         fi
     fi
 fi
@@ -3412,20 +3467,111 @@ apm_a2dp() {
         0) apm_mod=0 ;;
         1) apm_mod=1 ;;
         *) apm_mod=1
-           if [ "$(getprop ro.soc.manufacturer)" = QTI ] && [ "$(getprop ro.soc.model)" != SM8550 ]; then apm_mod=0; fi
+           if [ "$(getprop ro.soc.manufacturer)" = QTI ] && [ "$(getprop ro.soc.model)" != SM8550 ] && ! { [ "$(getprop ro.soc.model)" = SM8450 ] && [ -x "$STAGE/oneos_btaudio_hidl" ]; }; then apm_mod=0; fi
            if apm_s24u_module; then apm_mod=1; apm_s24u=1; fi ;;
     esac
     if [ "$apm_mod" = 1 ]; then
         apm_bt=/vendor/etc/bluetooth_audio_policy_configuration.xml
-        case "$(apm_format "$2")" in
+        apm_fmt=$(apm_format "$2")
+        case "$apm_fmt" in
             7.*) if $BB grep -qs 'AUDIO_DEVICE_OUT_BLUETOOTH_A2DP"' "${apm_bt%.xml}_7_0.xml"; then apm_bt="${apm_bt%.xml}_7_0.xml"; fi ;;
         esac
         if $BB grep -qs 'AUDIO_DEVICE_OUT_BLUETOOTH_A2DP"' "$apm_bt" && apm_hw_lib bluetooth \
-           && $BB grep -rqs -E 'ISehBluetoothAudioProviderFactory|IBluetoothAudioProviderFactory' /vendor/etc/vintf/ \
-           && apm_include "$2" "$apm_bt" "Bluetooth A2DP through the vendor's own Bluetooth audio module"; then
-            APM_NOTE="Bluetooth A2DP outputs added with the vendor's Bluetooth module (${apm_bt##*/})"
-            APM_ADDED=1
-            return 0
+           && { $BB grep -rqs -E 'ISehBluetoothAudioProviderFactory|IBluetoothAudioProviderFactory' /vendor/etc/vintf/ \
+                || { [ -x "$STAGE/oneos_btaudio_hidl" ] && $BB grep -rqs 'ISehBluetoothAudioProvidersFactory' /vendor/etc/vintf/; }; }; then
+            case "$apm_fmt:$apm_bt" in
+                7.*:*_7_0.xml) ;;
+                7.*:*)
+                    rm -f "$2.bt7"
+                    if awk '
+                        function blank(n,  s) { s = ""; while (n-- > 0) s = s " "; return s }
+                        { doc = doc $0 "\n" }
+                        END {
+                            w = doc
+                            while ((i = index(w, "<!--")) > 0) {
+                                j = index(substr(w, i), "-->"); if (!j) exit 1
+                                w = substr(w, 1, i - 1) blank(j + 2) substr(w, i + j + 2)
+                            }
+                            p = index(w, "</modules>"); if (!p || index(substr(w, p + 1), "</modules>")) exit 1
+                            b = p; while (b > 1 && substr(doc, b - 1, 1) != "\n") b--
+                            ind = substr(doc, b, p - b); lead = ""
+                            if (ind !~ /^[ \t]*$/) { ind = "    "; lead = "\n" ind }
+                            printf "%s", substr(doc, 1, p - 1) lead "    <!-- OneOS: Bluetooth A2DP through the vendor'\''s own Bluetooth audio module (7.0 syntax) -->\n" \
+                                ind "    <module name=\"bluetooth\" halVersion=\"2.0\">\n" \
+                                ind "        <mixPorts>\n" \
+                                ind "            <mixPort name=\"a2dp output\" role=\"source\"/>\n" \
+                                ind "            <mixPort name=\"hearing aid output\" role=\"source\">\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\"\n" \
+                                ind "                         samplingRates=\"24000 16000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "            </mixPort>\n" \
+                                ind "        </mixPorts>\n" \
+                                ind "        <devicePorts>\n" \
+                                ind "            <devicePort tagName=\"BT A2DP Out\" type=\"AUDIO_DEVICE_OUT_BLUETOOTH_A2DP\" role=\"sink\">\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_24_BIT_PACKED\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_8_24_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_32_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "            </devicePort>\n" \
+                                ind "            <devicePort tagName=\"BT A2DP Headphones\" type=\"AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_HEADPHONES\" role=\"sink\">\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_24_BIT_PACKED\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_8_24_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_32_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "            </devicePort>\n" \
+                                ind "            <devicePort tagName=\"BT A2DP Speaker\" type=\"AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_SPEAKER\" role=\"sink\">\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_24_BIT_PACKED\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_8_24_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "                <profile name=\"\" format=\"AUDIO_FORMAT_PCM_32_BIT\"\n" \
+                                ind "                         samplingRates=\"48000\"\n" \
+                                ind "                         channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n" \
+                                ind "            </devicePort>\n" \
+                                ind "            <devicePort tagName=\"BT Hearing Aid Out\" type=\"AUDIO_DEVICE_OUT_HEARING_AID\" role=\"sink\"/>\n" \
+                                ind "        </devicePorts>\n" \
+                                ind "        <routes>\n" \
+                                ind "            <route type=\"mix\" sink=\"BT A2DP Out\" sources=\"a2dp output\"/>\n" \
+                                ind "            <route type=\"mix\" sink=\"BT A2DP Headphones\" sources=\"a2dp output\"/>\n" \
+                                ind "            <route type=\"mix\" sink=\"BT A2DP Speaker\" sources=\"a2dp output\"/>\n" \
+                                ind "            <route type=\"mix\" sink=\"BT Hearing Aid Out\" sources=\"hearing aid output\"/>\n" \
+                                ind "        </routes>\n" \
+                                ind "    </module>\n" ind substr(doc, p)
+                        }' "$2" > "$2.bt7" && [ "$($BB grep -c 'AUDIO_DEVICE_OUT_BLUETOOTH_A2DP' "$2.bt7")" -ge 3 ]; then
+                        cat "$2.bt7" > "$2"
+                        rm -f "$2.bt7"
+                        APM_NOTE="Bluetooth A2DP outputs added with the vendor's Bluetooth module (inlined 7.0)"
+                        APM_ADDED=1
+                        return 0
+                    fi
+                    rm -f "$2.bt7" ;;
+            esac
+            if apm_include "$2" "$apm_bt" "Bluetooth A2DP through the vendor's own Bluetooth audio module"; then
+                APM_NOTE="Bluetooth A2DP outputs added with the vendor's Bluetooth module (${apm_bt##*/})"
+                APM_ADDED=1
+                return 0
+            fi
         fi
         if [ "$apm_s24u" = 1 ]; then
             APM_NOTE="no A2DP outputs added (S24 Ultra: the vendor's Bluetooth module is missing, and the primary module's play on the speaker)"; return 0
@@ -3708,12 +3854,136 @@ apm_speaker_deep_buffer() {
     return 0
 }
 
+# apm_sco <copy>: Samsung's plain /vendor/etc/audio_policy_configuration.xml often declares only
+# AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET (0x20) and omits AUDIO_DEVICE_OUT_BLUETOOTH_SCO (0x10)
+# and AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT (0x40), which _base.xml carries. AOSP's AudioService
+# registers 0x10 on HFP connect ("APM failed to make available device 0x10 ... error=1"), so
+# Bluetooth call output never becomes available.
+apm_sco() {
+    [ "${ONEOS_GUEST_APM_SCO:-1}" = 1 ] || return 0
+    apm_inc=$($BB grep -o 'href="/[^" ]*"' "$1" | $BB sed -e 's/^href="//' -e 's/"$//')
+    $BB grep -qs 'AUDIO_DEVICE_OUT_BLUETOOTH_SCO"' "$1" $apm_inc && return 0
+    $BB grep -qs 'AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET"' "$1" || return 0
+    rm -f "$1.sco"
+    if awk '
+        function blank(n,  s) { s = ""; while (n-- > 0) s = s " "; return s }
+        function attr(tag, name,  v, q) {
+            if (!match(tag, "[ \t\n]" name "[ \t\n]*=[ \t\n]*\"[^\"]*\"")) return ""
+            v = substr(tag, RSTART, RLENGTH); q = index(v, "\"")
+            return substr(v, q + 1, length(v) - q - 1)
+        }
+        function tagwith(m, el, key, val, want,  p, i, j, tag) {
+            p = m
+            while ((i = index(p, "<" el)) > 0) {
+                p = substr(p, i); j = index(p, ">"); if (!j) return ""
+                tag = substr(p, 1, j)
+                if (attr(tag, key) == val) return attr(tag, want)
+                p = substr(p, j + 1)
+            }
+            return ""
+        }
+        { doc = doc $0 "\n" }
+        END {
+            w = doc
+            while ((i = index(w, "<!--")) > 0) {
+                j = index(substr(w, i), "-->"); if (!j) exit 1
+                w = substr(w, 1, i - 1) blank(j + 2) substr(w, i + j + 2)
+            }
+            if (index(w, "OneOS BT SCO")) exit 1
+            if (!match(w, "<module[^>]*[ \t\n]name[ \t\n]*=[ \t\n]*\"primary\"[^>]*>")) exit 1
+            ms = RSTART; me = index(substr(w, ms), "</module>"); if (!me) exit 1
+            m = substr(w, ms, me - 1)
+            if (index(m, "AUDIO_DEVICE_OUT_BLUETOOTH_SCO\"") > 0) exit 1
+            hs = tagwith(m, "devicePort", "type", "AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET", "tagName")
+            if (hs == "") exit 1
+            src = tagwith(m, "route", "sink", hs, "sources")
+            if (src == "") exit 1
+            dp = index(m, "</devicePorts>"); rt = index(m, "</routes>")
+            if (!dp || rt < dp) exit 1
+            DP = ms + dp - 1; RT = ms + rt - 1
+            ind = "                "
+            ports = "<!-- OneOS BT SCO: match _base.xml SCO output device types -->\n" ind \
+                "<devicePort role=\"sink\" tagName=\"OneOS BT SCO\" type=\"AUDIO_DEVICE_OUT_BLUETOOTH_SCO\">\n" \
+                ind "    <profile channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\" format=\"AUDIO_FORMAT_PCM_16_BIT\" name=\"\" samplingRates=\"48000\" />\n" \
+                ind "</devicePort>\n" ind \
+                "<devicePort role=\"sink\" tagName=\"OneOS BT SCO Car Kit\" type=\"AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT\">\n" \
+                ind "    <profile channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\" format=\"AUDIO_FORMAT_PCM_16_BIT\" name=\"\" samplingRates=\"48000\" />\n" \
+                ind "</devicePort>\n" "            "
+            routes = "<route sink=\"OneOS BT SCO\" sources=\"" src "\" type=\"mix\" />\n" ind \
+                "<route sink=\"OneOS BT SCO Car Kit\" sources=\"" src "\" type=\"mix\" />\n" "            "
+            printf "%s", substr(doc, 1, DP - 1) ports substr(doc, DP, RT - DP) routes substr(doc, RT)
+        }' "$1" > "$1.sco" && [ "$($BB grep -c 'tagName="OneOS BT SCO' "$1.sco")" = 2 ]; then
+        cat "$1.sco" > "$1"
+        APM_SCO="Bluetooth SCO (0x10/0x40) outputs added on $src"
+        APM_ADDED=1
+    fi
+    rm -f "$1.sco"
+    return 0
+}
+
+# apm_telephony_tx <copy>: Samsung's plain /vendor/etc/audio_policy_configuration.xml omits
+# Telephony Tx (AUDIO_DEVICE_OUT_TELEPHONY_TX) and incall_music_uplink
+# (AUDIO_OUTPUT_FLAG_INCALL_MUSIC), which _base.xml carries. Without them, Google Dialer Audio
+# Emojis / Call Assist fail with "no telephonyDevice" and never inject audio into call uplink.
+apm_telephony_tx() {
+    [ "${ONEOS_GUEST_APM_TELEPHONY_TX:-1}" = 1 ] || return 0
+    apm_inc=$($BB grep -o 'href="/[^" ]*"' "$1" | $BB sed -e 's/^href="//' -e 's/"$//')
+    $BB grep -qs 'AUDIO_DEVICE_OUT_TELEPHONY_TX"' "$1" $apm_inc && return 0
+    $BB grep -qs 'AUDIO_DEVICE_OUT_TELEPHONY_TX"' /vendor/etc/audio_policy_configuration_base.xml /vendor/etc/audio_policy_configuration_sec.xml || return 0
+    rm -f "$1.teltx"
+    if awk '
+        function blank(n,  s) { s = ""; while (n-- > 0) s = s " "; return s }
+        { doc = doc $0 "\n" }
+        END {
+            w = doc
+            while ((i = index(w, "<!--")) > 0) {
+                j = index(substr(w, i), "-->"); if (!j) exit 1
+                w = substr(w, 1, i - 1) blank(j + 2) substr(w, i + j + 2)
+            }
+            if (index(w, "OneOS Telephony Tx")) exit 1
+            if (!match(w, "<module[^>]*[ \t\n]name[ \t\n]*=[ \t\n]*\"primary\"[^>]*>")) exit 1
+            ms = RSTART; me = index(substr(w, ms), "</module>"); if (!me) exit 1
+            m = substr(w, ms, me - 1)
+            if (index(m, "AUDIO_DEVICE_OUT_TELEPHONY_TX\"") > 0) exit 1
+            ad = index(m, "</attachedDevices>")
+            mp = index(m, "</mixPorts>")
+            dp = index(m, "</devicePorts>")
+            rt = index(m, "</routes>")
+            if (!ad || mp <= ad || dp <= mp || rt <= dp) exit 1
+            AD = ms + ad - 1; MP = ms + mp - 1; DP = ms + dp - 1; RT = ms + rt - 1
+            ind = "                "
+            att = "    <item>Telephony Tx</item>\n            "
+            mix = "<!-- OneOS Telephony Tx: match _base.xml uplink injection ports (Audio Emojis / Call Assist) -->\n" ind \
+                "<mixPort name=\"voice_tx\" role=\"source\">\n" \
+                ind "    <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\" samplingRates=\"8000 16000 48000\" channelMasks=\"AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO\" />\n" \
+                ind "</mixPort>\n" ind \
+                "<mixPort name=\"incall_music_uplink\" role=\"source\" flags=\"AUDIO_OUTPUT_FLAG_INCALL_MUSIC\">\n" \
+                ind "    <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\" samplingRates=\"8000 16000 48000\" channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\" />\n" \
+                ind "</mixPort>\n            "
+            dev = "<!-- OneOS Telephony Tx device -->\n" ind \
+                "<devicePort tagName=\"Telephony Tx\" type=\"AUDIO_DEVICE_OUT_TELEPHONY_TX\" role=\"sink\">\n" \
+                ind "    <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\" samplingRates=\"8000 16000\" channelMasks=\"AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO\" />\n" \
+                ind "</devicePort>\n            "
+            rte = "<!-- OneOS Telephony Tx route -->\n" ind \
+                "<route type=\"mix\" sink=\"Telephony Tx\" sources=\"voice_tx,incall_music_uplink\" />\n            "
+            printf "%s", substr(doc, 1, AD - 1) att substr(doc, AD, MP - AD) mix substr(doc, MP, DP - MP) dev substr(doc, DP, RT - DP) rte substr(doc, RT)
+        }' "$1" > "$1.teltx" &&         $BB grep -qs 'AUDIO_DEVICE_OUT_TELEPHONY_TX"' "$1.teltx" &&         $BB grep -qs 'AUDIO_OUTPUT_FLAG_INCALL_MUSIC' "$1.teltx" &&         $BB grep -qs 'sink="Telephony Tx"' "$1.teltx"; then
+        cat "$1.teltx" > "$1"
+        APM_TELTX="Telephony Tx / incall_music_uplink added"
+        APM_ADDED=1
+    fi
+    rm -f "$1.teltx"
+    return 0
+}
+
 apm_copy() {
     APM_NOTE=""
     APM_USB=""
     APM_DEEP=""
+    APM_SCO=""
+    APM_TELTX=""
     APM_ADDED=0
-    rm -f "$2" "$2.a2dp" "$2.inc" "$2.deep"
+    rm -f "$2" "$2.a2dp" "$2.inc" "$2.deep" "$2.sco" "$2.teltx"
     [ -f "$1" ] || return 1
     $BB sed -e "s#href=\"\([^/\"][^\"]*\)\"#href=\"${1%/*}/\1\"#g" "$1" > "$2" || return 1
     [ -s "$2" ] || return 1
@@ -3721,6 +3991,8 @@ apm_copy() {
     apm_a2dp "$1" "$2"
     apm_usb "$2"
     apm_speaker_deep_buffer "$2"
+    apm_sco "$2"
+    apm_telephony_tx "$2"
     [ -s "$2" ]
 }
 
@@ -3999,6 +4271,14 @@ if [ ! -e "$MIUI_FW/miui-services.jar" ] && [ ! -L "$MIUI_FW/miui-services.jar" 
                 if [ -n "$APM_DEEP" ]; then
                     GAPM_SAID="${GAPM_SAID:+$GAPM_SAID; }$APM_DEEP"
                     GAPM_LOST="${GAPM_LOST:+$GAPM_LOST, }Speaker stays 16-bit primary/fast"
+                fi
+                if [ -n "$APM_SCO" ]; then
+                    GAPM_SAID="${GAPM_SAID:+$GAPM_SAID; }$APM_SCO"
+                    GAPM_LOST="${GAPM_LOST:+$GAPM_LOST, }BT SCO calls unavailable"
+                fi
+                if [ -n "$APM_TELTX" ]; then
+                    GAPM_SAID="${GAPM_SAID:+$GAPM_SAID; }$APM_TELTX"
+                    GAPM_LOST="${GAPM_LOST:+$GAPM_LOST, }no telephony uplink audio injection"
                 fi
                 [ -n "$GAPM_SAID" ] || GAPM_SAID="${APM_NOTE}${APM_USB:+; $APM_USB}"
                 [ -n "$GAPM_LOST" ] || GAPM_LOST="custom audio routing"
@@ -4566,7 +4846,7 @@ STAGE="$STAGE" BB="$BB" /system/bin/sh "$STAGE/fold8_pixel.sh" prepare || exit 3
 #   turns on OPPO's full compact window mode (compat mode, starting windows,
 #   animations); the .lite variant was already on.
 # - radio.support_5g (ONEOS_GUEST_5G=0 leaves it out): without it ColorOS
-#   telephony picks 4G mode 22 and masks NR out (run 29: LTE only on SIM 2's carrier
+#   telephony picks 4G mode 22 and masks NR out (run 29: LTE only on mobily
 #   while One UI showed 5G).
 # - radio.support_dual_nr, only with support_5g (ONEOS_GUEST_DUAL_5G=0 leaves
 #   it out): the Find N6 is a dual-5G phone (its my_product feature file
@@ -5596,6 +5876,22 @@ if [ -f "$STAGE/OneOSDefaultRefresh.apk" ] && [ ! -L "$STAGE/OneOSDefaultRefresh
         OEM_FILES="$OEM_FILES overlay/OneOSDefaultRefresh.apk" &&
         echo "Refresh rate: framework default 120 Hz (OneOSDefaultRefresh.apk)"
 fi
+rm -f "$STAGE/oem/overlay/OneOSBiometricSensors.apk"
+if [ -f "$STAGE/OneOSBiometricSensors.apk" ] && [ ! -L "$STAGE/OneOSBiometricSensors.apk" ]; then
+    mkdir -p "$STAGE/oem/overlay" &&
+        cp "$STAGE/OneOSBiometricSensors.apk" "$STAGE/oem/overlay/" &&
+        chmod 755 "$STAGE/oem" "$STAGE/oem/overlay" && chmod 644 "$STAGE/oem/overlay/OneOSBiometricSensors.apk" &&
+        OEM_FILES="$OEM_FILES overlay/OneOSBiometricSensors.apk" &&
+        echo "Biometrics: HIDL fingerprint & UDFPS overlay staged (OneOSBiometricSensors.apk)"
+fi
+rm -f "$STAGE/oem/overlay/OneOSAutoBrightness.apk"
+if [ -f "$STAGE/OneOSAutoBrightness.apk" ] && [ ! -L "$STAGE/OneOSAutoBrightness.apk" ]; then
+    mkdir -p "$STAGE/oem/overlay" &&
+        cp "$STAGE/OneOSAutoBrightness.apk" "$STAGE/oem/overlay/" &&
+        chmod 755 "$STAGE/oem" "$STAGE/oem/overlay" && chmod 644 "$STAGE/oem/overlay/OneOSAutoBrightness.apk" &&
+        OEM_FILES="$OEM_FILES overlay/OneOSAutoBrightness.apk" &&
+        echo "Display: auto-brightness & S22U float range overlay staged (OneOSAutoBrightness.apk)"
+fi
 # PixelOS's screen corners at this phone's radius (0.5.36, switcher/overlays/pixel_corners): its
 # SystemUI's corner images are AOSP's 8 dp, so apps rounding to the display's radius (One UI's,
 # 118 px on the A36) left grey corners the panel did not hide (owner, A36: "that grey area is coming
@@ -5954,6 +6250,8 @@ if [ "${ONEOS_GUEST_SEAPP:-1}" = 1 ]; then
                             if (!(v in known)) {
                                 b = v; sub(/_[0-9]+$/, "", b)
                                 if (b != v && (b in known)) { $i = k "=" b; mapped = mapped " " v "->" b }
+                                else if (v == "pcc_component" && ("priv_app" in known)) { $i = k "=priv_app"; mapped = mapped " " v "->priv_app" }
+                                else if (v == "pcc_data_file" && ("privapp_data_file" in known)) { $i = k "=privapp_data_file"; mapped = mapped " " v "->privapp_data_file" }
                                 else bad = bad " " v
                             }
                         }
@@ -5968,6 +6266,31 @@ if [ "${ONEOS_GUEST_SEAPP:-1}" = 1 ]; then
             $BB mount --bind "$out" "$f" &&
                 echo "Bound $(basename "$f"): $(grep -c '^# OneOS: host policy lacks' "$out") rule(s) with types the host policy lacks commented out, $(grep -c '^# OneOS: mapped' "$out") mapped to their base type"
             echo "    types missing: $(grep '^# OneOS: host policy lacks' "$out" | cut -d: -f2 | sed 's/^ host policy lacks //' | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+        done
+    fi
+fi
+# Android 17 PCC data dirs on One UI 8.0 (ensure -pcc CE/DE dirs exist with appId+20000):
+if [ "$A17_ON_A16" = 1 ] && [ -d "$STAGE/data/user/0/com.google.android.as" ] && [ ! -L "$STAGE/data/user/0" ]; then
+    _as_uid=$($BB stat -c %u "$STAGE/data/user/0/com.google.android.as" 2>/dev/null)
+    case "$_as_uid" in ""|*[!0-9]*) _as_uid=0 ;; esac
+    if [ "$_as_uid" -ge 10000 ] && [ "$_as_uid" -le 19999 ]; then
+        _pcc_uid=$((_as_uid + 20000))
+        _c1=$((_pcc_uid % 256))
+        _c2=$((256 + _pcc_uid / 256))
+        _pcc_ctx="u:object_r:privapp_data_file:s0:c${_c1},c${_c2},c512,c768"
+        for _pcc_base in "$STAGE/data/user/0" "$STAGE/data/user_de/0"; do
+            [ -d "$_pcc_base" ] && [ ! -L "$_pcc_base" ] || continue
+            _pcc_d="$_pcc_base/com.google.android.as-pcc"
+            _pcc_mode=0771
+            [ "$_pcc_base" = "$STAGE/data/user_de/0" ] && _pcc_mode=0700
+            _pcc_cur=$($BB stat -c %u "$_pcc_d" 2>/dev/null)
+            if [ ! -d "$_pcc_d" ] || [ "$_pcc_cur" != "$_pcc_uid" ]; then
+                mkdir -p "$_pcc_d/files" "$_pcc_d/cache" "$_pcc_d/code_cache"
+                $BB chown -R "${_pcc_uid}:${_pcc_uid}" "$_pcc_d"
+                $BB chmod "$_pcc_mode" "$_pcc_d" "$_pcc_d/files" "$_pcc_d/cache" "$_pcc_d/code_cache"
+                chcon -R "$_pcc_ctx" "$_pcc_d" 2>/dev/null || $BB chcon -R "$_pcc_ctx" "$_pcc_d" 2>/dev/null || true
+                echo "Prepared PCC data dir: $_pcc_d (uid $_pcc_uid)"
+            fi
         done
     fi
 fi
@@ -8895,7 +9218,7 @@ GUEST_OPLUS=0
 # Preferred (attach) APN per SIM, from One UI: oneos_switch.sh recorded
 # host_pref_apn ("slot mcc mnc apn") while One UI's telephony provider ran.
 # Runs 41 and 42: with no preferred APN for SIM 2 (a fresh stage) Pixel's
-# DataProfileManager took the carrier's first APN, web1, as the LTE attach APN;
+# DataProfileManager took the first mobily APN, web1, as the LTE attach APN;
 # SIM 2 left LTE a second later and stayed on 3G for the session. One UI and
 # ColorOS attach with web2. Picking it in Settings once the session runs is too
 # late (the modem has given up on LTE by then), and that pick stays in the stage.
@@ -8905,7 +9228,7 @@ GUEST_OPLUS=0
 # removed; and apn_id<sub> / explicit_set_called<sub> are dropped from
 # preferred-apn. With no saved id, getPreferredApnId looks the APN up by the
 # fields present (getString(field + sub)) and keeps it when exactly one APN
-# matches (web2: one, row 8 in run 42); no match leaves the guest's own
+# matches (mobily web2: one, row 8 in run 42); no match leaves the guest's own
 # choice, as before. Guest sub = slot + 1 (runs 41 and 42; the UI activator logs
 # the guest's mapping). Android's SharedPreferences text XML; a .bak left by an
 # interrupted write is what Android would load, so it is taken first. Never
@@ -9011,26 +9334,26 @@ fi
 # Run 43, the first run with the import: One UI's LE keys are not in the layout
 # the Pixel stack reads (LE_KEY_PID = 16-byte IRK, address type 00 or 01, the
 # identity address). Every device's PID decoded to type 149, 181 or 13 and a
-# made-up identity address (earbuds xx:xx -> yy:yy), and the stack used it anyway:
+# made-up identity address (Buds3 12:8c -> d9:78), and the stack used it anyway:
 # Java and native sent A2DP, HFP and the pairing record itself to that address,
 # so A2DP had no active peer (no Bluetooth audio session, PAL -19 on every
 # write), HFP never got its service-level connection and SCO was refused. So
 # the stage file is now One UI's through BT_SAN_AWK: if any device's LE_KEY_PID
 # is not that layout with its own address, the file's LE layout is not the
-# guest's (a car kit's LE_KEY_PENC was refused too), so every device loses its
+# guest's (the Haval's LE_KEY_PENC was refused too), so every device loses its
 # LE records (LE_*, Le*, AddrType, ServiceLe, GATT caching, LE Audio, CSIP,
 # hearing aid, VCP), LE-only devices (DevType 2) are dropped and dual-mode ones
 # become BR/EDR (DevType 3 -> 1); BR/EDR link keys stay. An AOSP-layout file
 # passes unchanged. If the filter or the check after it fails, the guest starts
 # with no pairings (the stage's bt_config.conf and .bak deleted): never an
 # unchecked copy, and never run 43's stage file (One UI's bad PID data plus the
-# guest's own key for the earbuds). ONEOS_GUEST_BT_LE_SANITIZE=0 skips the LE part (since
+# guest's own Buds3 key). ONEOS_GUEST_BT_LE_SANITIZE=0 skips the LE part (since
 # run 44 the link key check below still runs). diag_bt/ gets the shape of One
 # UI's file and of the guest's previous one (BT_SHAPE_AWK: key names, value
 # lengths, hex or not, small type values, where the device's own address sits
 # in LE_KEY_PID), never a key value or a full address. Run 43 also had the
-# imported link key rejected (HCI_ERR_AUTH_FAILURE at the earbuds' first
-# connection); the earbuds then asked to pair again and the guest's stack
+# imported link key rejected (HCI_ERR_AUTH_FAILURE at the Buds3's first
+# connection); the Buds3 then asked to pair again and the guest's stack
 # auto-accepted it, which replaced their key for this phone and broke One UI's
 # pairing. Never pair One UI's devices in the guest (docs/pixel-guest.md).
 # Run 44: One UI's link keys are not AOSP's. diag_bt/shape_oneui.txt has
@@ -9737,7 +10060,7 @@ cat > "$STAGE/data/local/tmp/net_fix.sh" <<'NETFIX'
 # tables; 0.4.58 limits the rule to what the phone itself sends, iif lo, so the
 # hotspot's forwarded traffic keeps netd's tethering rules.)
 # Usable = an IPv4 address AND a carrier. After One UI stops, wlan0 keeps One
-# UI's DHCP address with the link down (run 28: 192.168.x.y on a "linkdown"
+# UI's DHCP address with the link down (run 28: 192.168.100.36 on a "linkdown"
 # wlan0 all session); picking it sent all traffic to a dead link.
 # 0.5.56: both the host's watcher and the guest's app loop run this every 10 s,
 # screen off too, about 40 programs a pass (A35 battery report: the loops' CPU
@@ -9746,7 +10069,10 @@ cat > "$STAGE/data/local/tmp/net_fix.sh" <<'NETFIX'
 # there is nothing to repair and it stops there. The sum is written when the
 # script ends (after its own changes); the switch removes it at every start.
 # ONEOS_NETFIX_FULL=1 always runs it.
-NFS="${0%/*}/.net_fix.sum"
+case "$0" in
+    /data/local/tmp/net_fix.sh) NFS="${0%/*}/.net_fix.guest.sum" ;;
+    *) NFS="${0%/*}/.net_fix.host.sum" ;;
+esac
 # Brief forms and IPv4 routes only: the address lifetimes and IPv6 route
 # expiries count down every second (A36: no pass ever matched with them).
 nf_sum() { { ip -br link show; ip -4 -br addr show; ip rule show; ip -4 route show table all; } 2>/dev/null | md5sum; }
@@ -9772,7 +10098,8 @@ usable() {
 tdev() {
     case "$1" in
         ''|*[!0-9]*) echo "$1" ;;
-        *) ip route show table "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}' ;;
+        *) { ip -4 route show table "$1"; ip -6 route show table "$1"; } 2>/dev/null |
+            awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}' ;;
     esac
 }
 iface=""
@@ -9868,7 +10195,7 @@ done
 exit 0
 NETFIX
 chmod 755 "$STAGE/data/local/tmp/net_fix.sh" 2>/dev/null || true
-rm -f "$STAGE/data/local/tmp/.net_fix.sum"
+rm -f "$STAGE/data/local/tmp/.net_fix.sum" "$STAGE/data/local/tmp/.net_fix.host.sum" "$STAGE/data/local/tmp/.net_fix.guest.sum"
 
 cat > "$STAGE/data/local/tmp/app_storage_loop.sh" <<'APPLOOP'
 #!/system/bin/sh
@@ -9929,17 +10256,51 @@ while true; do
     # package compile -m speed" made both speed).
     if [ $up -eq 6 ] && [ ! -f /data/oneos_dexopt_ui.disable ] &&
         [ ! -f /data/oneos_dexopt.enable ]; then
-        uikey=$(cat /system/framework/framework.jar 2>/dev/null | md5sum | cut -d' ' -f1)
-        if [ -n "$uikey" ] && [ "$(cat /data/oneos_dexopt_ui.done 2>/dev/null)" != "$uikey" ]; then
-            ( ime=$(settings get secure default_input_method 2>/dev/null | cut -d/ -f1)
-              uipkgs=$(pm list packages -f 2>/dev/null | grep -E '/(OplusLauncher|SystemUI|ColorPanoramicSystemUI|Settings|WirelessSettings|OplusGestureUI|Aod|AssistantScreen|SmartSideBar|VariUIEngine|OplusSecurityKeyboard|KeKeThemeSpace|Wallpapers|SystemUIGoogle|SettingsGoogle|NexusLauncherRelease|Launcher3QuickStep|Launcher3|TrebuchetQuickStep|Trebuchet|Lawnchair|ParanoidLauncher|WallpaperPickerGoogleRelease|ThemePicker)/[^/=]*\.apk=' | sed 's/.*=//')
-              case "$ime" in ''|null) ;; *) uipkgs="$uipkgs $ime" ;; esac
-              echo "$(date) dexopt-ui: compiling the UI apps:" $uipkgs >> /data/app_storage.log
-              for p in $uipkgs; do
-                  cmd package compile -m speed "$p" >> /data/oneos_dexopt_ui.log 2>&1
-              done
-              echo "$uikey" > /data/oneos_dexopt_ui.done
-              echo "$(date) dexopt-ui: done" >> /data/app_storage.log ) < /dev/null > /dev/null 2>&1 &
+        uikey=$(cat /system/framework/framework.jar /data/misc/apexdata/com.android.art/dalvik-cache/arm64/boot.oat 2>/dev/null | md5sum | cut -d' ' -f1)
+        need_ui=0
+        [ -n "$uikey" ] && [ "$(cat /data/oneos_dexopt_ui.done 2>/dev/null)" != "$uikey" ] && need_ui=1
+        if [ "$need_ui" = 1 ] || [ -f /data/oneos_dexopt_user.pending ]; then
+            ( if [ "$need_ui" = 1 ]; then
+                  ime=$(settings get secure default_input_method 2>/dev/null | cut -d/ -f1)
+                  uipkgs=$(pm list packages -f 2>/dev/null | grep -E '/(OplusLauncher|SystemUI|ColorPanoramicSystemUI|Settings|WirelessSettings|OplusGestureUI|Aod|AssistantScreen|SmartSideBar|VariUIEngine|OplusSecurityKeyboard|KeKeThemeSpace|Wallpapers|SystemUIGoogle|SettingsGoogle|NexusLauncherRelease|Launcher3QuickStep|Launcher3|TrebuchetQuickStep|Trebuchet|Lawnchair|ParanoidLauncher|WallpaperPickerGoogleRelease|ThemePicker)/[^/=]*\.apk=' | sed 's/.*=//')
+                  case "$ime" in ''|null) ;; *) uipkgs="$uipkgs $ime" ;; esac
+                  echo "$(date) dexopt-ui: compiling the UI apps:" $uipkgs >> /data/app_storage.log
+                  for p in $uipkgs; do
+                      cmd package compile -m speed -f "$p" >> /data/oneos_dexopt_ui.log 2>&1
+                  done
+                  echo "$uikey" > /data/oneos_dexopt_ui.done
+                  echo "$(date) dexopt-ui: done" >> /data/app_storage.log
+              fi
+              if [ -f /data/oneos_dexopt_user.pending ]; then
+                  echo "$(date) dexopt-user: compiling uncompiled user apps" >> /data/app_storage.log
+                  : > /data/oneos_dexopt_user.log
+                  u_cnt=0
+                  pm list packages -f 2>/dev/null | grep '^package:/data/app/' | while IFS= read -r line; do
+                      apk=${line#package:}; apk=${apk%=*}
+                      p=${line##*=}
+                      dir=${apk%/*}
+                      [ -n "$p" ] && [ -d "$dir" ] || continue
+                      if [ -f "$dir/oat/arm64/base.odex" ] || [ -f "$dir/oat/arm/base.odex" ]; then
+                          continue
+                      fi
+                      if [ -s "/data/misc/profiles/cur/0/$p/primary.prof" ] || [ -s "/data/misc/profiles/ref/$p/primary.prof" ]; then
+                          mode=speed-profile
+                      else
+                          sz=$(stat -c %s "$apk" 2>/dev/null || echo 0)
+                          case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+                          if [ "$sz" -gt 0 ] && [ "$sz" -le 62914560 ]; then
+                              mode=speed
+                          else
+                              mode=speed-profile
+                          fi
+                      fi
+                      echo "compile $mode $p" >> /data/oneos_dexopt_user.log
+                      nice -n 10 cmd package compile -m "$mode" "$p" >> /data/oneos_dexopt_user.log 2>&1
+                      u_cnt=$((u_cnt + 1))
+                  done
+                  rm -f /data/oneos_dexopt_user.pending
+                  echo "$(date) dexopt-user: done" >> /data/app_storage.log
+              fi ) < /dev/null > /dev/null 2>&1 &
         fi
     fi
     netout=$(/system/bin/sh /data/local/tmp/net_fix.sh 2>/dev/null)
