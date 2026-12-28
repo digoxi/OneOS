@@ -270,6 +270,11 @@ touch /data/local/tmp/oneos/data/oneos_rec_stop 2>/dev/null
 _wg=$(cat "$S/data/oneos_wacom_guard.pid" 2>/dev/null) || true
 [ -n "$_wg" ] && grep -q wacom_sleep_guard "/proc/$_wg/cmdline" 2>/dev/null && { kill -STOP "$_wg" 2>/dev/null; pkill -P "$_wg" 2>/dev/null; kill -9 "$_wg" 2>/dev/null; } || true
 rm -f "$S/data/oneos_wacom_guard.pid" 2>/dev/null || true
+_ag=$(cat "$S/data/oneos_aa_refresh_guard.pid" 2>/dev/null) || true
+[ -n "$_ag" ] && grep -q aa_refresh_guard "/proc/$_ag/cmdline" 2>/dev/null && { kill -STOP "$_ag" 2>/dev/null; pkill -P "$_ag" 2>/dev/null; kill -9 "$_ag" 2>/dev/null; } || true
+_aw=$(cat "$S/data/oneos_aa_refresh_wd.pid" 2>/dev/null) || true
+[ -n "$_aw" ] && kill -9 "$_aw" 2>/dev/null || true
+rm -f "$S/data/oneos_aa_refresh_guard.pid" "$S/data/oneos_aa_refresh_wd.pid" 2>/dev/null || true
 [ -w /sys/class/sec/sec_epen/epen_disable_mode ] && echo 0 > /sys/class/sec/sec_epen/epen_disable_mode 2>/dev/null || true
 # Restore only limits still owned by this session before One UI resumes.
 STAGE="$S" BB="$BB" /system/bin/sh "$S/fold8_coloros.sh" performance-restore || echo "Performance limits: restore failed; see performance_handover.log"

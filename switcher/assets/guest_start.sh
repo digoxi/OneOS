@@ -4957,6 +4957,10 @@ if [ -f /data/oneos_bin/wacom_sleep_guard.sh ]; then
     /system/bin/sh /data/oneos_bin/wacom_sleep_guard.sh </dev/null >/dev/null 2>&1 &
     echo "[Pivoted Root] Launched wacom_sleep_guard.sh ($!)"
 fi
+if [ -f /data/oneos_bin/aa_refresh_guard.sh ]; then
+    /system/bin/sh /data/oneos_bin/aa_refresh_guard.sh </dev/null >/dev/null 2>&1 &
+    echo "[Pivoted Root] Launched aa_refresh_guard.sh ($!)"
+fi
 
 if [ -f /data/system/oneos_fp_enroll_once ]; then
     rm -f /data/system/oneos_fp_enroll_once
